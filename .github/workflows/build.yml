@@ -2,11 +2,16 @@ name: Build NoiseBrick
 on: [push]
 jobs:
   build:
-    runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/shauninman/miyoomini-toolchain:latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - name: Install ARM Toolchain & SDL 1.2
+        run: |
+          sudo dpkg --add-architecture armhf
+          sudo sed -i 's/deb http:\/\/https://ubuntu.com\/ubuntu\//deb [arch=amd64] http:\/\/https://ubuntu.com\/ubuntu\//g' /etc/apt/sources.list
+          echo "deb [arch=armhf] http://ubuntu.com jammy main universe" | sudo tee -a /etc/apt/sources.list
+          sudo apt-get update
+          sudo apt-get install -y g++-arm-linux-gnueabihf libsdl1.2-dev:armhf
       - name: Compile and Package
         run: |
           mkdir -p out/NoiseBrick
