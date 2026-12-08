@@ -7,15 +7,15 @@ jobs:
       image: dockcross/linux-armv7
     steps:
       - uses: actions/checkout@v4
-      - name: Build SDL 1.2 & Compile NoiseBrick
+      - name: Compile NoiseBrick
         run: |
           curl -sL https://libsdl.org | tar xz
-          cd SDL-1.2.15
-          ./configure --host=arm-linux-gnueabihf --prefix=/usr/arm-linux-gnueabihf --disable-video-x11 --disable-video-opengl --enable-video-fbcon --enable-alsa --disable-shared --enable-static
-          make -j$(nproc) && make install
-          cd ..
+          cp SDL-1.2.15/include/SDL_config_minimal.h SDL-1.2.15/include/SDL_config.h
           mkdir -p out/NoiseBrick
-          arm-linux-gnueabihf-g++ -O3 -std=c++17 main.cpp -o out/NoiseBrick/NoiseBrick -I/usr/arm-linux-gnueabihf/include -L/usr/arm-linux-gnueabihf/lib -lSDL -lpthread -ldl -static-libstdc++ -static-libgcc
+          arm-linux-gnueabihf-g++ -O3 -std=c++17 main.cpp -o out/NoiseBrick/NoiseBrick \
+            -ISDL-1.2.15/include \
+            -Wl,--unresolved-symbols=ignore-all \
+            -static-libstdc++ -static-libgcc
           printf '#!/bin/sh\nprogdir=$(dirname "$0")/NoiseBrick\ncd "$progdir"\nHOME="$progdir" ./NoiseBrick\n' > out/NoiseBrick.sh
           chmod +x out/NoiseBrick/NoiseBrick out/NoiseBrick.sh
       - name: Upload ready APPS package
