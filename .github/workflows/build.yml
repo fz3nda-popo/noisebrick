@@ -2,20 +2,20 @@ name: Build NoiseBrick
 on: [push]
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
+    container:
+      image: dockcross/linux-armv7
     steps:
       - uses: actions/checkout@v4
-      - name: Install ARM Toolchain & SDL 1.2
+      - name: Build SDL 1.2 & Compile NoiseBrick
         run: |
-          sudo dpkg --add-architecture armhf
-          sudo sed -i 's|deb http://|deb [arch=amd64] http://|g' /etc/apt/sources.list
-          echo "deb [arch=armhf] http://ubuntu.com jammy main universe" | sudo tee -a /etc/apt/sources.list
-          sudo apt-get update
-          sudo apt-get install -y g++-arm-linux-gnueabihf libsdl1.2-dev:armhf
-      - name: Compile and Package
-        run: |
+          curl -sL https://libsdl.org | tar xz
+          cd SDL-1.2.15
+          ./configure --host=arm-linux-gnueabihf --prefix=/usr/arm-linux-gnueabihf --disable-video-x11 --disable-video-opengl --enable-video-fbcon --enable-alsa --disable-shared --enable-static
+          make -j$(nproc) && make install
+          cd ..
           mkdir -p out/NoiseBrick
-          arm-linux-gnueabihf-g++ -O3 -std=c++17 main.cpp -o out/NoiseBrick/NoiseBrick -lSDL -lpthread
+          arm-linux-gnueabihf-g++ -O3 -std=c++17 main.cpp -o out/NoiseBrick/NoiseBrick -I/usr/arm-linux-gnueabihf/include -L/usr/arm-linux-gnueabihf/lib -lSDL -lpthread -ldl -static-libstdc++ -static-libgcc
           printf '#!/bin/sh\nprogdir=$(dirname "$0")/NoiseBrick\ncd "$progdir"\nHOME="$progdir" ./NoiseBrick\n' > out/NoiseBrick.sh
           chmod +x out/NoiseBrick/NoiseBrick out/NoiseBrick.sh
       - name: Upload ready APPS package
