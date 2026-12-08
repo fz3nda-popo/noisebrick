@@ -1,0 +1,20 @@
+name: Build NoiseBrick
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/shauninman/miyoomini-toolchain:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and Package
+        run: |
+          mkdir -p out/NoiseBrick
+          arm-linux-gnueabihf-g++ -O3 -std=c++17 main.cpp -o out/NoiseBrick/NoiseBrick -lSDL -lpthread
+          printf '#!/bin/sh\nprogdir=$(dirname "$0")/NoiseBrick\ncd "$progdir"\nHOME="$progdir" ./NoiseBrick\n' > out/NoiseBrick.sh
+          chmod +x out/NoiseBrick/NoiseBrick out/NoiseBrick.sh
+      - name: Upload ready APPS package
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoiseBrick-GarlicOS-APPS
+          path: out/
