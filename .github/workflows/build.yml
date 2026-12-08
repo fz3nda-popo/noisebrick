@@ -19,10 +19,10 @@ jobs:
           cp SDL-1.2.15/include/SDL_config_minimal.h SDL-1.2.15/include/SDL_config.h
           sed -i '1i #define HAVE_STDINT_H 1\n#define HAVE_STDIO_H 1\n#define HAVE_STDLIB_H 1\n#define HAVE_STRING_H 1\n#define HAVE_MATH_H 1' SDL-1.2.15/include/SDL_config.h
 
-          echo "" | arm-linux-gnueabihf-gcc -x c - -shared -Wl,-soname,libSDL-1.2.so.0 -o sysroot/lib/libSDL.so
+          echo "" | $CC -x c - -shared -Wl,-soname,libSDL-1.2.so.0 -o sysroot/lib/libSDL.so
 
           mkdir -p out/NoiseBrick
-          arm-linux-gnueabihf-g++ -O3 -std=c++17 main.cpp -o out/NoiseBrick/NoiseBrick \
+          $CXX -O3 -std=c++17 main.cpp -o out/NoiseBrick/NoiseBrick \
             -Isysroot/include -Lsysroot/lib \
             -Wl,--allow-shlib-undefined \
             -lSDL -lpthread -lm -static-libstdc++ -static-libgcc
