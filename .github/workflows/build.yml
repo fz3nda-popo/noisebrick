@@ -2,39 +2,49 @@ name: Build NoiseBrick
 on: [push]
 jobs:
   build:
-    runs-on: ubuntu-latest
-    container:
-      image: dockcross/linux-armv7
+    runs-on: ubuntu-20.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: libsdl-org/SDL-1.2
           path: SDL-1.2.15
-      - name: Compile NoiseBrick for RG35XX (GarlicOS)
+      - name: Build Static SDL 1.2 & NoiseBrick (ARM Hard-Float)
         run: |
           set -e
-          mkdir -p sysroot/include sysroot/lib
-          ln -s "$(pwd)/SDL-1.2.15/include" sysroot/include/SDL
-          cp SDL-1.2.15/include/SDL_config_minimal.h SDL-1.2.15/include/SDL_config.h
-          sed -i 's/typedef /\/\/ typedef /g' SDL-1.2.15/include/SDL_config.h
-          sed -i '1i #define HAVE_STDINT_H 1\n#define HAVE_STDIO_H 1\n#define HAVE_STDLIB_H 1\n#define HAVE_STRING_H 1\n#define HAVE_MATH_H 1' SDL-1.2.15/include/SDL_config.h
+          sudo apt-get update
+          sudo apt-get install -y g++-arm-linux-gnueabihf gcc-arm-linux-gnueabihf make autoconf automake libtool
 
-          cat << 'EOF' > stub.c
-          void SDL_Init(void){} void SDL_ShowCursor(void){} void SDL_SetVideoMode(void){}
-          void SDL_OpenAudio(void){} void SDL_PauseAudio(void){} void SDL_PollEvent(void){}
-          void SDL_LockSurface(void){} void SDL_FillRect(void){} void SDL_UnlockSurface(void){}
-          void SDL_Flip(void){} void SDL_Delay(void){} void SDL_CloseAudio(void){}
-          void SDL_Quit(void){} void SDL_GetKeyState(void){}
-          EOF
-          $CC stub.c -shared -Wl,-soname,libSDL-1.2.so.0 -o sysroot/lib/libSDL.so
+          # 1. Компилируем статическую SDL 1.2 (fbcon + alsa/oss) под armhf
+          cd SDL-1.2.15
+          ./autogen.sh
+          CFLAGS="-O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard -fcommon" \
+          ./configure --host=arm-linux-gnueabihf --prefix="$(pwd)/../sysroot" \
+            --disable-shared --enable-static \
+            --disable-video-x11 --disable-video-opengl --disable-video-dummy \
+            --enable-video-fbcon --enable-alsa --enable-oss \
+            --disable-cdrom --disable-joystick --disable-input-tslib
+          make -j$(nproc)
+          make install
+          cd ..
 
+          # 2. Собираем полностью автономный бинарник NoiseBrick
           mkdir -p out/NoiseBrick
-          $CXX -O3 -std=c++17 main.cpp -o out/NoiseBrick/NoiseBrick \
+          arm-linux-gnueabihf-g++ -O3 -std=c++17 -march=armv7-a -mfpu=neon -mfloat-abi=hard \
+            main.cpp -o out/NoiseBrick/NoiseBrick \
             -Isysroot/include -Lsysroot/lib \
-            -lSDL -lpthread -lm -static-libstdc++ -static-libgcc
+            -lSDL -lpthread -lm -ldl -static
 
-          printf '#!/bin/sh\nprogdir=$(dirname "$0")/NoiseBrick\ncd "$progdir"\nHOME="$progdir" ./NoiseBrick\n' > out/NoiseBrick.sh
+          # 3. Создаем скрипт запуска с выводом экрана через fbcon
+          cat << 'EOF' > out/NoiseBrick.sh
+          #!/bin/sh
+          progdir=$(dirname "$0")/NoiseBrick
+          cd "$progdir"
+          export SDL_VIDEODRIVER=fbcon
+          export SDL_FBDEV=/dev/fb0
+          export SDL_NOMOUSE=1
+          HOME="$progdir" ./NoiseBrick > "$progdir/log.txt" 2>&1
+          EOF
           chmod +x out/NoiseBrick/NoiseBrick out/NoiseBrick.sh
       - name: Upload ready APPS package
         uses: actions/upload-artifact@v4
