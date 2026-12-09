@@ -16,23 +16,31 @@ const int SCREEN_H = 480;
 const int SAMPLE_RATE = 44100;
 const int BUFFER_SIZE = 2048; // Оптимальный размер буфера для ATM7039S (без зависаний)
 
-// Стандартная карта кнопок джойстика RG35XX в GarlicOS
+// Карта кнопок джойстика для конкретного устройства пользователя (RG35XX,
+// не plus), подтверждена логом [input] joybutton=N при последовательном
+// нажатии MENU, Vol+, Vol-, Start, Select (в этом порядке) -> 9,10,11,8,7.
+// B/A/Y/X/L1/R1/L2/R2 НЕ переподтверждались отдельным логом: они оставлены
+// как были, т.к. соответствующие им действия (mute/trig/randomize/fine-adjust)
+// визуально работали правильно ("интерфейс работает"). Но ниже L2/R2 = 6/7
+// численно совпадает с подтверждённым SELECT = 7 — это может означать, что
+// нажатие Select также срабатывает как R2 (случайное быстрое изменение
+// параметра). Проверьте на устройстве: нажмите Select отдельно, без Start,
+// на любом параметре — не прыгает ли его значение. Если да, пришлите лог
+// нажатия одного только R1/R2, чтобы развести эти коды окончательно.
 enum RGJoyButton {
-    JOY_B      = 0,
-    JOY_A      = 1,
-    JOY_Y      = 2,
-    JOY_X      = 3,
-    JOY_L1     = 4,
-    JOY_R1     = 5,
-    JOY_L2     = 6,
-    JOY_R2     = 7,
-    JOY_SELECT = 8,
-    JOY_START  = 9,
-    JOY_MENU   = 10,
-    JOY_UP     = 11,
-    JOY_DOWN   = 12,
-    JOY_LEFT   = 13,
-    JOY_RIGHT  = 14
+    JOY_B        = 0,
+    JOY_A        = 1,
+    JOY_Y        = 2,
+    JOY_X        = 3,
+    JOY_L1       = 4,
+    JOY_R1       = 5,
+    JOY_L2       = 6,
+    JOY_R2       = 7,
+    JOY_SELECT   = 7,  // подтверждено логом; см. предупреждение выше про коллизию с JOY_R2
+    JOY_START    = 8,  // подтверждено логом
+    JOY_MENU     = 9,  // подтверждено логом
+    JOY_VOL_UP   = 10, // подтверждено логом (физическая Vol+)
+    JOY_VOL_DOWN = 11  // подтверждено логом (физическая Vol-)
 };
 
 // Компактный встроенный шрифт 5x7 (ASCII 32..95)
@@ -124,6 +132,13 @@ struct SynthChannel {
 SynthChannel channels[3];
 float scopeBuffer[SCREEN_W];
 int scopeWriteIdx = 0;
+
+// Общая громкость всего приложения (0.0..1.0), регулируется Vol+/Vol-.
+// Читается/пишется из разных потоков (главный поток - ввод и отрисовка,
+// аудио-поток - в audioCallback), поэтому все изменения и чтения для
+// отрисовки оборачиваются в SDL_LockAudio()/SDL_UnlockAudio().
+float masterVolume = 0.8f;
+const float MASTER_VOLUME_STEP = 0.05f;
 
 float processChannel(SynthChannel& ch, float prevChOut) {
     float env = ch.active ? 1.0f : ch.trigEnv;
@@ -236,7 +251,14 @@ void audioCallback(void* userdata, Uint8* stream, int len) {
         float c2 = processChannel(channels[2], c1);
 
         float mix = std::tanh((c0 + c1 + c2) * 0.85f);
-        Sint16 sample = (Sint16)(mix * 30000.0f);
+        // masterVolume применяется ПОСЛЕ сатурации (tanh), чтобы громкость
+        // приложения не влияла на характер дисторшна синтеза — она просто
+        // ослабляет итоговый сигнал. Чтение без SDL_LockAudio: колбэк и так
+        // выполняется, пока основной поток не держит замок (см. комментарий
+        // у объявления masterVolume) — лишняя блокировка внутри самого
+        // колбэка привела бы к взаимной блокировке с SDL_LockAudio в главном
+        // потоке.
+        Sint16 sample = (Sint16)(mix * masterVolume * 30000.0f);
         out[i * 2]     = sample; // Left
         out[i * 2 + 1] = sample; // Right
 
@@ -581,6 +603,19 @@ int main(int argc, char* argv[]) {
                     case JOY_START:
                         if (joy && SDL_JoystickGetButton(joy, JOY_SELECT)) running = false;
                         break;
+                    case JOY_MENU: // подтверждено логом: быстрый выход кнопкой MENU
+                        running = false;
+                        break;
+                    case JOY_VOL_UP:
+                        SDL_LockAudio();
+                        masterVolume = std::clamp(masterVolume + MASTER_VOLUME_STEP, 0.0f, 1.0f);
+                        SDL_UnlockAudio();
+                        break;
+                    case JOY_VOL_DOWN:
+                        SDL_LockAudio();
+                        masterVolume = std::clamp(masterVolume - MASTER_VOLUME_STEP, 0.0f, 1.0f);
+                        SDL_UnlockAudio();
+                        break;
                     default: break;
                 }
             }
@@ -611,6 +646,16 @@ int main(int argc, char* argv[]) {
                     case SDLK_SPACE: randomizeChannel(chIdx); rndFlashFrames = 6; break;
                     case SDLK_LSHIFT: triggerRandomAll(); break;
                     case SDLK_ESCAPE: running = false; break;
+                    case SDLK_PAGEUP: // аналог Vol+ для теста на ПК
+                        SDL_LockAudio();
+                        masterVolume = std::clamp(masterVolume + MASTER_VOLUME_STEP, 0.0f, 1.0f);
+                        SDL_UnlockAudio();
+                        break;
+                    case SDLK_PAGEDOWN: // аналог Vol- для теста на ПК
+                        SDL_LockAudio();
+                        masterVolume = std::clamp(masterVolume - MASTER_VOLUME_STEP, 0.0f, 1.0f);
+                        SDL_UnlockAudio();
+                        break;
                     default: break;
                 }
             }
@@ -626,6 +671,16 @@ int main(int argc, char* argv[]) {
         drawRectOutline(screen, 10, 8, SCREEN_W - 20, scopeH, gridCol);
         drawLine(screen, 11, 8 + scopeH / 2, SCREEN_W - 11, 8 + scopeH / 2, 0xFF1A1D24);
         drawTextCentered(screen, 68, 15, "NOISEBRICK // 3CH", 0xFF6B7280, 1);
+
+        {
+            // Индикатор общей громкости приложения (Vol+/Vol-).
+            SDL_LockAudio();
+            float mv = masterVolume;
+            SDL_UnlockAudio();
+            char volStr[16];
+            std::snprintf(volStr, sizeof(volStr), "VOL %d%%", (int)(mv * 100.0f + 0.5f));
+            drawTextCentered(screen, 68, 26, volStr, 0xFF6B7280, 1);
+        }
 
         int prevX = 12;
         int prevY = 8 + scopeH / 2;
@@ -685,7 +740,7 @@ int main(int argc, char* argv[]) {
         }
 
         drawTextCentered(screen, SCREEN_W / 2, SCREEN_H - 15,
-                         "DPAD:NAV  L1/R1:FINE  L2/R2:FAST  A:MUTE  B:TRIG  X:RND-CH  Y:RND-ALL  SEL+START:EXIT",
+                         "DPAD:NAV  L1/R1:FINE  L2/R2:FAST  A:MUTE  B:TRIG  X:RND-CH  Y:RND-ALL  MENU:EXIT",
                          0xFF6B7280, 1);
 
         SDL_UnlockSurface(screen);
