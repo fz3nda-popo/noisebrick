@@ -59,7 +59,9 @@ jobs:
             -I"$SYSROOT/include" -L"$SYSROOT/lib" \
             -lSDL -lasound -lpthread -lm -ldl -static
 
-          # 4. Скрипт запуска: создаем чистый минимальный alsa.conf (без плагинов, напрямую к hw:0,0 / hw:0,1 / hw:0,2)
+          # 4. Копируем полные конфиги ALSA и добавляем аппаратный slave в .asoundrc + отладку ALSA
+          cp -r "$SYSROOT/share/alsa" out/NoiseBrick/alsa_share
+
           cat << 'EOF' > out/NoiseBrick.sh
           #!/bin/sh
           progdir=$(dirname "$0")/NoiseBrick
@@ -68,46 +70,39 @@ jobs:
           export SDL_FBDEV=/dev/fb0
           export SDL_NOMOUSE=1
           export SDL_AUDIODRIVER=alsa
-          export ALSA_CONFIG_PATH="$progdir/minimal_alsa.conf"
+          export ALSA_CONFIG_DIR="$progdir/alsa_share"
+          export ALSA_CONFIG_PATH="$progdir/alsa_share/alsa.conf"
 
-          cat << 'ALSACONF' > "$progdir/minimal_alsa.conf"
-          pcm.default {
+          # Пробуем по очереди hw:0,0 -> hw:0,1 -> hw:0,2 с полным выводом ошибок ALSA в log.txt
+          for dev in 0 1 2; do
+            cat << ALSACONF > "$progdir/.asoundrc"
+          pcm.!default {
               type hw
               card 0
-              device 0
+              device $dev
           }
-          pcm.dev1 {
-              type hw
-              card 0
-              device 1
-          }
-          pcm.dev2 {
-              type hw
-              card 0
-              device 2
-          }
-          ctl.default {
+          ctl.!default {
               type hw
               card 0
           }
           ALSACONF
-
-          # Размьючиваем аппаратный кодек ATM7039S (если есть amixer)
-          amixer sset Master unmute >/dev/null 2>&1
-          amixer sset Master 85% >/dev/null 2>&1
-          amixer sset Speaker unmute >/dev/null 2>&1
-          amixer sset Speaker 85% >/dev/null 2>&1
-          amixer sset PCM 85% >/dev/null 2>&1
-          amixer sset 'DAC' 85% >/dev/null 2>&1
-
-          # Пробуем по очереди устройства hw:0,0 -> hw:0,1 -> hw:0,2
-          for dev in default dev1 dev2; do
-            export AUDIODEV="$dev"
-            HOME="$progdir" ./NoiseBrick > "$progdir/log.txt" 2>&1
+            export AUDIODEV="hw:0,$dev"
+            echo "=== TRYING hw:0,$dev ===" > "$progdir/log.txt"
+            HOME="$progdir" ./NoiseBrick >> "$progdir/log.txt" 2>&1
             if ! grep -q "AUDIO] FAIL" "$progdir/log.txt"; then
               break
             fi
           done
+
+          # Если всё равно FAIL — записываем в log.txt параметры звуковой карты ядра (/proc/asound)
+          if grep -q "AUDIO] FAIL" "$progdir/log.txt"; then
+            echo "=== /proc/asound/pcm ===" >> "$progdir/log.txt"
+            cat /proc/asound/pcm >> "$progdir/log.txt" 2>&1
+            echo "=== /proc/asound/card0/pcm0p/sub0/hw_params ===" >> "$progdir/log.txt"
+            cat /proc/asound/card0/pcm0p/sub0/hw_params >> "$progdir/log.txt" 2>&1
+            echo "=== amixer controls ===" >> "$progdir/log.txt"
+            amixer contents >> "$progdir/log.txt" 2>&1
+          fi
           EOF
           chmod +x out/NoiseBrick/NoiseBrick out/NoiseBrick.sh
       - name: Upload ready APPS package
