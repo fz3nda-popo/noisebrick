@@ -9,85 +9,48 @@ jobs:
         with:
           repository: libsdl-org/SDL-1.2
           path: SDL-1.2.15
-      - uses: actions/checkout@v4
-        with:
-          repository: alsa-project/alsa-lib
-          ref: v1.0.29
-          path: alsa-lib
-      - name: Build uClibc-compatible ALSA + SDL 1.2 & NoiseBrick
+      - name: Build Static SDL 1.2 & NoiseBrick (ARM Hard-Float)
         run: |
           set -e
           sudo apt-get update
           sudo apt-get install -y g++-arm-linux-gnueabihf gcc-arm-linux-gnueabihf make autoconf automake libtool
 
-          SYSROOT="$(pwd)/sysroot"
-          mkdir -p "$SYSROOT"
-
-          # 1. Компилируем статическую alsa-lib v1.0.29 (совместимую с ioctl старого ядра 3.4 Actions ATM7039S!)
-          cd alsa-lib
-          libtoolize --force --copy --automake
-          aclocal
-          autoheader
-          automake --foreign --copy --add-missing
-          autoconf
-          CFLAGS="-O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard" \
-          ./configure --host=arm-linux-gnueabihf --prefix="$SYSROOT" \
-            --enable-static --disable-shared --disable-python
-          make -j$(nproc)
-          make install
-          cd ..
-
-          # 2. Компилируем статическую SDL 1.2 с вшитой старой ALSA
+          # Компилируем статическую SDL 1.2 (fbcon + joystick) под armhf
           cd SDL-1.2.15
           ./autogen.sh
-          CFLAGS="-O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard -fcommon -I$SYSROOT/include" \
-          LDFLAGS="-L$SYSROOT/lib" \
-          ./configure --host=arm-linux-gnueabihf --prefix="$SYSROOT" \
+          CFLAGS="-O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard -fcommon" \
+          ./configure --host=arm-linux-gnueabihf --prefix="$(pwd)/../sysroot" \
             --disable-shared --enable-static \
             --disable-video-x11 --disable-video-opengl --disable-video-dummy \
-            --enable-video-fbcon --enable-alsa --disable-alsa-shared \
-            --with-alsa-prefix="$SYSROOT/lib" --with-alsa-inc-prefix="$SYSROOT/include" \
-            --enable-joystick --disable-cdrom --disable-input-tslib
+            --enable-video-fbcon --enable-joystick \
+            --disable-cdrom --disable-input-tslib
           make -j$(nproc)
           make install
           cd ..
 
-          # 3. Собираем полностью автономный статический бинарник
+          if ! arm-linux-gnueabihf-nm sysroot/lib/libSDL.a | grep -q "T SDL_JoystickOpen"; then
+            echo "ERROR: SDL_JoystickOpen not found in libSDL.a" >&2
+            exit 1
+          fi
+
+          # Собираем автономный статический бинарник (звук идёт через системный aplay)
           mkdir -p out/NoiseBrick
           arm-linux-gnueabihf-g++ -O3 -std=c++17 -march=armv7-a -mfpu=neon -mfloat-abi=hard \
             main.cpp -o out/NoiseBrick/NoiseBrick \
-            -I"$SYSROOT/include" -L"$SYSROOT/lib" \
-            -lSDL -lasound -lpthread -lm -ldl -static
+            -Isysroot/include -Lsysroot/lib \
+            -lSDL -lpthread -lm -ldl -static
 
-          # 4. Копируем конфиги ALSA v1.0.29
-          cp -r "$SYSROOT/share/alsa" out/NoiseBrick/alsa_share
-          cat << 'ALSACONF' >> out/NoiseBrick/alsa_share/alsa.conf
-
-          pcm.!default {
-              type plug
-              slave.pcm "hw:0,0"
-          }
-          ctl.!default {
-              type hw
-              card 0
-          }
-          ALSACONF
-
-          # 5. Скрипт запуска с чистым возвратом в GarlicOS (перерисовка экрана при выходе)
+          # Скрипт запуска с чистым окружением для системного aplay и сбросом fb0 при выходе
           cat << 'EOF' > out/NoiseBrick.sh
           #!/bin/sh
           progdir=$(dirname "$0")/NoiseBrick
           cd "$progdir"
+          unset ALSA_CONFIG_PATH
+          unset ALSA_CONFIG_DIR
           export SDL_VIDEODRIVER=fbcon
           export SDL_FBDEV=/dev/fb0
           export SDL_NOMOUSE=1
-          export SDL_AUDIODRIVER=alsa
-          export ALSA_CONFIG_DIR="$progdir/alsa_share"
-          export ALSA_CONFIG_PATH="$progdir/alsa_share/alsa.conf"
-
           HOME="$progdir" ./NoiseBrick > "$progdir/log.txt" 2>&1
-
-          # Возвращаем управление дисплеем оболочке GarlicOS (устраняет чёрный экран после выхода!)
           dd if=/dev/zero of=/dev/fb0 bs=1228800 count=1 >/dev/null 2>&1
           killall -CONT MainUI >/dev/null 2>&1
           EOF
