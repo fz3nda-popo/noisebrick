@@ -6,6 +6,8 @@
 #include <ctime>
 #include <algorithm>
 #include <vector>
+#include <unistd.h>
+#include <fcntl.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -389,15 +391,43 @@ void drawRandomButton(SDL_Surface* s, int x, int y, int w, int h, bool focused, 
 }
 
 int main(int argc, char* argv[]) {
+    // --- Лог-файл для диагностики ---
+    // Стандартный stdout/stderr на этой прошивке никуда не выводится,
+    // поэтому перенаправляем их в файл на карте памяти и отключаем буферизацию,
+    // чтобы строки появлялись в логе даже если процесс потом зависнет.
+    int logfd = open("/mnt/sdcard/noisebrick.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (logfd >= 0) {
+        dup2(logfd, STDOUT_FILENO);
+        dup2(logfd, STDERR_FILENO);
+        close(logfd);
+    }
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+
     std::srand((unsigned int)std::time(nullptr));
 
     // Инициализируем видео и джойстик
-    SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_AUDIO);
+    printf("[init] SDL_Init...\n");
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_AUDIO) != 0) {
+        printf("[init] SDL_Init FAILED: %s\n", SDL_GetError());
+        return 1;
+    }
     SDL_ShowCursor(SDL_DISABLE);
     SDL_JoystickEventState(SDL_ENABLE);
     SDL_Joystick* joy = SDL_JoystickOpen(0);
+    if (!joy) {
+        printf("[init] SDL_JoystickOpen(0) failed: %s (продолжаем без джойстика)\n", SDL_GetError());
+    }
 
+    printf("[init] SDL_SetVideoMode...\n");
     SDL_Surface* screen = SDL_SetVideoMode(SCREEN_W, SCREEN_H, 32, SDL_SWSURFACE);
+    if (!screen) {
+        printf("[init] SDL_SetVideoMode FAILED: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    printf("[init] video OK, format BitsPerPixel=%d BytesPerPixel=%d\n",
+           screen->format->BitsPerPixel, screen->format->BytesPerPixel);
 
     for (int i = 0; i < 3; i++) channels[i].init(i);
 
@@ -433,16 +463,22 @@ int main(int argc, char* argv[]) {
             case 5: target = &ch.vol; break;
         }
         if (target) {
+            // Блокируем аудио-поток на время записи параметра, т.к. он же
+            // читает эти поля в processChannel() из колбэка в другом потоке.
+            SDL_LockAudio();
             *target = std::clamp(*target + delta, 0.0f, 1.0f);
+            SDL_UnlockAudio();
         }
     };
 
     auto randomizeChannel = [&](int idx) {
+        SDL_LockAudio();
         channels[idx].wave     = (float)rand() / (float)RAND_MAX;
         channels[idx].freq     = (float)rand() / (float)RAND_MAX;
         channels[idx].distType = (float)rand() / (float)RAND_MAX;
         channels[idx].distAmt  = 0.15f + 0.85f * ((float)rand() / (float)RAND_MAX);
         channels[idx].cutoff   = 0.20f + 0.80f * ((float)rand() / (float)RAND_MAX);
+        SDL_UnlockAudio();
     };
 
     auto triggerRandomAll = [&]() {
@@ -465,7 +501,8 @@ int main(int argc, char* argv[]) {
     while (running) {
         // Запускаем аудио после отрисовки первых 3 кадров (защита от deadlock на ATM7039S)
         if (!audioStarted && frameCounter == 3) {
-            SDL_AudioSpec desired, obtained;
+            printf("[audio] SDL_OpenAudio...\n");
+            SDL_AudioSpec desired;
             std::memset(&desired, 0, sizeof(desired));
             desired.freq = SAMPLE_RATE;
             desired.format = AUDIO_S16SYS;
@@ -473,8 +510,20 @@ int main(int argc, char* argv[]) {
             desired.samples = BUFFER_SIZE;
             desired.callback = audioCallback;
             desired.userdata = NULL;
-            if (SDL_OpenAudio(&desired, &obtained) == 0) {
+            // ВАЖНО: передаём NULL вторым аргументом, а не &obtained.
+            // Если передать указатель на obtained, SDL НЕ конвертирует звук
+            // под желаемый формат — колбэк должен сам работать с тем, что
+            // реально выдало железо. На ATM7039S реальный формат звукового
+            // чипа может не совпадать с desired (частота/каналы/формат),
+            // а audioCallback() ниже жёстко рассчитан на 44100/стерео/S16 —
+            // несовпадение приводило к тишине и зависанию. С NULL же SDL
+            // сама ресэмплирует и сконвертирует звук, и колбэк гарантированно
+            // получает именно запрошенный формат.
+            if (SDL_OpenAudio(&desired, NULL) == 0) {
+                printf("[audio] SDL_OpenAudio OK\n");
                 SDL_PauseAudio(0);
+            } else {
+                printf("[audio] SDL_OpenAudio FAILED: %s (продолжаем без звука)\n", SDL_GetError());
             }
             audioStarted = true;
         }
@@ -507,10 +556,16 @@ int main(int argc, char* argv[]) {
 
                     case JOY_A:
                         if (curRow == -1) triggerRandomAll();
-                        else channels[chIdx].active = !channels[chIdx].active;
+                        else {
+                            SDL_LockAudio();
+                            channels[chIdx].active = !channels[chIdx].active;
+                            SDL_UnlockAudio();
+                        }
                         break;
                     case JOY_B:
+                        SDL_LockAudio();
                         channels[chIdx].trigEnv = 1.0f;
+                        SDL_UnlockAudio();
                         break;
                     case JOY_X:
                         randomizeChannel(chIdx);
@@ -539,8 +594,19 @@ int main(int argc, char* argv[]) {
                     case SDLK_DOWN:  moveDown(); break;
                     case SDLK_e:     adjustParam(-0.02f); break;
                     case SDLK_t:     adjustParam(+0.02f); break;
-                    case SDLK_LCTRL: if (curRow == -1) triggerRandomAll(); else channels[chIdx].active = !channels[chIdx].active; break;
-                    case SDLK_LALT:  channels[chIdx].trigEnv = 1.0f; break;
+                    case SDLK_LCTRL:
+                        if (curRow == -1) triggerRandomAll();
+                        else {
+                            SDL_LockAudio();
+                            channels[chIdx].active = !channels[chIdx].active;
+                            SDL_UnlockAudio();
+                        }
+                        break;
+                    case SDLK_LALT:
+                        SDL_LockAudio();
+                        channels[chIdx].trigEnv = 1.0f;
+                        SDL_UnlockAudio();
+                        break;
                     case SDLK_SPACE: randomizeChannel(chIdx); rndFlashFrames = 6; break;
                     case SDLK_LSHIFT: triggerRandomAll(); break;
                     case SDLK_ESCAPE: running = false; break;
@@ -626,8 +692,10 @@ int main(int argc, char* argv[]) {
         SDL_Delay(16);
     }
 
+    printf("[shutdown] exiting main loop\n");
     if (audioStarted) SDL_CloseAudio();
     if (joy) SDL_JoystickClose(joy);
     SDL_Quit();
+    printf("[shutdown] done\n");
     return 0;
 }
