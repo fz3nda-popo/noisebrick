@@ -3,17 +3,26 @@ on: [push]
 jobs:
   build:
     runs-on: ubuntu-latest
+    container:
+      image: debian:buster
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: libsdl-org/SDL-1.2
           path: SDL-1.2.15
-      - name: Build Static SDL 1.2 & NoiseBrick (ARM Hard-Float)
+      - name: Build Static SDL 1.2 & NoiseBrick (Debian Buster glibc 2.28)
         run: |
           set -e
-          sudo apt-get update
-          sudo apt-get install -y g++-arm-linux-gnueabihf gcc-arm-linux-gnueabihf make autoconf automake libtool
+          sed -i 's|deb.debian.org|archive.debian.org|g' /etc/apt/sources.list
+          sed -i 's|security.debian.org|archive.debian.org|g' /etc/apt/sources.list
+          sed -i '/buster-updates/d' /etc/apt/sources.list
+
+          apt-get -o Acquire::Check-Valid-Until=false update
+          apt-get install -y --no-install-recommends \
+            g++-arm-linux-gnueabihf gcc-arm-linux-gnueabihf \
+            make autoconf automake libtool ca-certificates
+
           # 1. Компилируем статическую SDL 1.2 (fbcon + alsa/oss + joystick) под armhf
           cd SDL-1.2.15
           ./autogen.sh
@@ -27,32 +36,22 @@ jobs:
           make -j$(nproc)
           make install
           cd ..
-          # 1b. Проверяем, что джойстик реально попал в статическую библиотеку —
-          # если configure всё же отключил его (например, из-за отсутствия
-          # linux/joystick.h в toolchain), сборка упадёт здесь явно и с понятной
-          # причиной, а не на линковке NoiseBrick позже.
-          echo "== Checking joystick symbols in libSDL.a =="
+
+          # 2. Проверяем наличие символов джойстика
           if ! arm-linux-gnueabihf-nm sysroot/lib/libSDL.a | grep -q "T SDL_JoystickOpen"; then
-            echo "ERROR: SDL_JoystickOpen not found in libSDL.a — joystick support was not built." >&2
-            echo "Check SDL-1.2.15/config.log for 'joystick' to see why configure disabled it." >&2
+            echo "ERROR: SDL_JoystickOpen not found in libSDL.a" >&2
             exit 1
           fi
-          echo "OK: joystick symbols present."
-          # 2. Собираем полностью автономный бинарник NoiseBrick
+
+          # 3. Собираем бинарник под glibc 2.28 (без -static, чтобы работал dlopen для ALSA)
           mkdir -p out/NoiseBrick
-          # ВАЖНО: без -static. Полностью статический бинарник не может делать
-          # dlopen() shared-библиотек в рантайме, а ALSA-бэкенд SDL1.2 именно
-          # так подгружает libasound.so.2 — со -static это давало
-          # "No available audio device" даже при явном SDL_AUDIODRIVER=alsa.
-          # SDL (.a) и C++ рантайм линкуем статически (не зависим от версии
-          # libstdc++ на устройстве), а libc/libdl/libpthread/libm оставляем
-          # динамическими — это и есть то, что нужно dlopen'у.
           arm-linux-gnueabihf-g++ -O3 -std=c++17 -march=armv7-a -mfpu=neon -mfloat-abi=hard \
             main.cpp -o out/NoiseBrick/NoiseBrick \
             -Isysroot/include -Lsysroot/lib \
             -lSDL -lpthread -lm -ldl \
             -static-libgcc -static-libstdc++
-          # 3. Создаем скрипт запуска с выводом экрана через fbcon
+
+          # 4. Скрипт запуска
           cat << 'EOF' > out/NoiseBrick.sh
           #!/bin/sh
           progdir=$(dirname "$0")/NoiseBrick
@@ -60,16 +59,7 @@ jobs:
           export SDL_VIDEODRIVER=fbcon
           export SDL_FBDEV=/dev/fb0
           export SDL_NOMOUSE=1
-          # Явно задаём аудио-драйвер вместо автодетекта SDL (порядок
-          # auto-detect между oss/alsa не всегда даёт рабочее устройство).
-          # Если звука всё ещё нет, попробуйте заменить alsa на dsp.
           export SDL_AUDIODRIVER=alsa
-          # На некоторых сборках GarlicOS микшер ALSA по умолчанию замьючен
-          # или выставлен на минимум — на звук приложения это не влияет через
-          # SDL, но физически из динамика ничего не будет слышно. Пытаемся
-          # размьютить и поднять громкость; если amixer/эти контролы
-          # отсутствуют на устройстве, команды просто тихо завершатся ошибкой
-          # и ни на что не повлияют.
           amixer sset Master unmute >/dev/null 2>&1
           amixer sset Master 80% >/dev/null 2>&1
           amixer sset Speaker unmute >/dev/null 2>&1
