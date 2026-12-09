@@ -18,6 +18,8 @@ const int SCREEN_W = 640;
 const int SCREEN_H = 480;
 const int SAMPLE_RATE = 44100;
 const int BUFFER_SIZE = 2048;
+const int MAX_DELAY_SAMPLES = SAMPLE_RATE; // 1.0 сек максимальный дилей на канал
+const int NUM_PRESETS = 15;
 
 // Подтверждённая карта кнопок RG35XX (GarlicOS)
 enum RGJoyButton {
@@ -66,7 +68,29 @@ const char* WAVE_NAMES[] = { "SIN", "SAW", "SQR", "WHT", "PNK", "MTL" };
 enum DistType { DIST_DRV = 0, DIST_BIT, DIST_FLD, DIST_RNG, DIST_COUNT };
 const char* DIST_NAMES[] = { "DRV", "BIT", "FLD", "RNG" };
 
+struct ChannelPresetData {
+    float wave;
+    float freq;
+    float distType;
+    float distAmt;
+    float cutoff;
+    float vol;
+    float res;
+    float lfoRate;
+    float lfoDepth;
+    float delayTime;
+    float delayFb;
+    float delayMix;
+    bool active;
+};
+
+struct PresetSlot {
+    bool used;
+    ChannelPresetData ch[3];
+};
+
 struct SynthChannel {
+    // Страница 1
     float wave;
     float freq;
     float distType;
@@ -74,17 +98,30 @@ struct SynthChannel {
     float cutoff;
     float vol;
 
+    // Страница 2
+    float res;       // Резонанс фильтра
+    float lfoRate;   // Скорость LFO (0.1 .. 25 Гц)
+    float lfoDepth;  // Глубина LFO
+    float delayTime; // Время дилея (20 .. 900 мс)
+    float delayFb;   // Обратная связь дилея
+    float delayMix;  // Громкость дилея
+
     bool active;
     float trigEnv;
+    int page; // 0 или 1
 
+    // Состояние DSP
     double phase;
     double metalPhases[6];
     float pinkB0, pinkB1, pinkB2;
-    float lpState;
+    float svfLow, svfBand;
     float holdSample;
     int holdCounter;
     double lfoPhase;
     float lastOut;
+
+    std::vector<float> delayBuf;
+    int delayWriteIdx;
 
     void init(int idx) {
         wave = (idx == 0) ? 0.6f : (idx == 1 ? 0.8f : 0.2f);
@@ -93,16 +130,41 @@ struct SynthChannel {
         distAmt = 0.35f;
         cutoff = 0.75f;
         vol = 0.65f;
+
+        res = 0.25f;
+        lfoRate = 0.30f;
+        lfoDepth = 0.20f;
+        delayTime = 0.35f;
+        delayFb = 0.40f;
+        delayMix = 0.0f;
+
         active = (idx == 0);
         trigEnv = 0.0f;
+        page = 0;
+
         phase = 0.0;
         for (int i = 0; i < 6; i++) metalPhases[i] = 0.0;
         pinkB0 = pinkB1 = pinkB2 = 0.0f;
-        lpState = 0.0f;
+        svfLow = svfBand = 0.0f;
         holdSample = 0.0f;
         holdCounter = 0;
         lfoPhase = 0.0;
         lastOut = 0.0f;
+
+        delayBuf.assign(MAX_DELAY_SAMPLES, 0.0f);
+        delayWriteIdx = 0;
+    }
+
+    ChannelPresetData toPreset() const {
+        return { wave, freq, distType, distAmt, cutoff, vol,
+                 res, lfoRate, lfoDepth, delayTime, delayFb, delayMix, active };
+    }
+
+    void fromPreset(const ChannelPresetData& d) {
+        wave = d.wave; freq = d.freq; distType = d.distType; distAmt = d.distAmt;
+        cutoff = d.cutoff; vol = d.vol; res = d.res; lfoRate = d.lfoRate;
+        lfoDepth = d.lfoDepth; delayTime = d.delayTime; delayFb = d.delayFb;
+        delayMix = d.delayMix; active = d.active;
     }
 
     int getWaveIndex() const {
@@ -118,13 +180,25 @@ struct SynthChannel {
     float getFreqHz() const {
         return 25.0f * std::pow(160.0f, freq);
     }
+
+    float getLfoHz() const {
+        return 0.1f * std::pow(250.0f, lfoRate); // 0.1 Гц .. 25.0 Гц
+    }
+
+    int getDelayMs() const {
+        return 20 + (int)(delayTime * 880.0f); // 20 мс .. 900 мс
+    }
 };
 
 SynthChannel channels[3];
+PresetSlot presets[NUM_PRESETS];
+int currentPresetIdx = 0;
+
 float scopeBuffer[SCREEN_W];
 int scopeWriteIdx = 0;
 
-std::atomic<float> masterVolume{0.85f};
+std::atomic<float> masterVolume{0.75f};
+float startupFadeGain = 0.0f; // Плавный старт от 0.0 до 1.0
 const float MASTER_VOLUME_STEP = 0.05f;
 std::atomic<bool> audioLockFlag{false};
 
@@ -135,6 +209,45 @@ inline void unlockDSP() {
     audioLockFlag.store(false, std::memory_order_release);
 }
 
+// Сохранение и загрузка громкости (config.dat)
+void saveConfig() {
+    FILE* f = std::fopen("config.dat", "wb");
+    if (f) {
+        float mv = masterVolume.load();
+        std::fwrite(&mv, sizeof(float), 1, f);
+        std::fclose(f);
+    }
+}
+
+void loadConfig() {
+    FILE* f = std::fopen("config.dat", "rb");
+    if (f) {
+        float mv = 0.75f;
+        if (std::fread(&mv, sizeof(float), 1, f) == 1) {
+            masterVolume.store(std::clamp(mv, 0.0f, 1.0f));
+        }
+        std::fclose(f);
+    }
+}
+
+// Сохранение и загрузка 15 пресетов (presets.dat)
+void savePresetsToFile() {
+    FILE* f = std::fopen("presets.dat", "wb");
+    if (f) {
+        std::fwrite(presets, sizeof(PresetSlot), NUM_PRESETS, f);
+        std::fclose(f);
+    }
+}
+
+void loadPresetsFromFile() {
+    std::memset(presets, 0, sizeof(presets));
+    FILE* f = std::fopen("presets.dat", "rb");
+    if (f) {
+        std::fread(presets, sizeof(PresetSlot), NUM_PRESETS, f);
+        std::fclose(f);
+    }
+}
+
 float processChannel(SynthChannel& ch, float prevChOut) {
     float env = ch.active ? 1.0f : ch.trigEnv;
     if (ch.trigEnv > 0.0001f) {
@@ -143,113 +256,140 @@ float processChannel(SynthChannel& ch, float prevChOut) {
         ch.trigEnv = 0.0f;
     }
 
-    if (env <= 0.0001f || ch.vol <= 0.001f) {
-        ch.lastOut = 0.0f;
-        return 0.0f;
-    }
-
-    ch.lfoPhase += 2.5 / SAMPLE_RATE;
+    // LFO генератор
+    float lfoHz = ch.getLfoHz();
+    ch.lfoPhase += lfoHz / SAMPLE_RATE;
     if (ch.lfoPhase >= 1.0) ch.lfoPhase -= 1.0;
     float lfoVal = std::sin(ch.lfoPhase * 2.0 * M_PI);
 
-    float hz = ch.getFreqHz() * (1.0f + lfoVal * 0.04f);
-    double inc = hz / SAMPLE_RATE;
-    ch.phase += inc;
-    if (ch.phase >= 1.0) ch.phase -= 1.0;
+    float drySig = 0.0f;
+    if (env > 0.0001f && ch.vol > 0.001f) {
+        float pitchMod = 1.0f + lfoVal * ch.lfoDepth * 0.25f;
+        float hz = ch.getFreqHz() * pitchMod;
+        double inc = hz / SAMPLE_RATE;
+        ch.phase += inc;
+        if (ch.phase >= 1.0) ch.phase -= 1.0;
 
-    float osc = 0.0f;
-    int wIdx = ch.getWaveIndex();
-    float white = ((float)rand() / (float)RAND_MAX) * 2.0f - 1.0f;
+        float osc = 0.0f;
+        int wIdx = ch.getWaveIndex();
+        float white = ((float)rand() / (float)RAND_MAX) * 2.0f - 1.0f;
 
-    switch (wIdx) {
-        case WAVE_SIN:
-            osc = std::sin(ch.phase * 2.0 * M_PI);
-            break;
-        case WAVE_SAW:
-            osc = (float)(ch.phase * 2.0 - 1.0);
-            break;
-        case WAVE_SQR:
-            osc = (ch.phase < 0.5) ? 1.0f : -1.0f;
-            break;
-        case WAVE_WHT:
-            osc = white;
-            break;
-        case WAVE_PNK:
-            ch.pinkB0 = 0.99765f * ch.pinkB0 + white * 0.0990460f;
-            ch.pinkB1 = 0.96300f * ch.pinkB1 + white * 0.2965164f;
-            ch.pinkB2 = 0.57000f * ch.pinkB2 + white * 1.0526913f;
-            osc = (ch.pinkB0 + ch.pinkB1 + ch.pinkB2 + white * 0.1848f) * 0.25f;
-            break;
-        case WAVE_MTL: {
-            const double ratios[6] = {1.0, 1.483, 1.932, 2.546, 2.630, 3.897};
-            float sum = 0.0f;
-            for (int i = 0; i < 6; i++) {
-                ch.metalPhases[i] += inc * ratios[i];
-                if (ch.metalPhases[i] >= 1.0) ch.metalPhases[i] -= 1.0;
-                sum += (ch.metalPhases[i] < 0.5) ? 1.0f : -1.0f;
+        switch (wIdx) {
+            case WAVE_SIN:
+                osc = std::sin(ch.phase * 2.0 * M_PI);
+                break;
+            case WAVE_SAW:
+                osc = (float)(ch.phase * 2.0 - 1.0);
+                break;
+            case WAVE_SQR:
+                osc = (ch.phase < 0.5) ? 1.0f : -1.0f;
+                break;
+            case WAVE_WHT:
+                osc = white;
+                break;
+            case WAVE_PNK:
+                ch.pinkB0 = 0.99765f * ch.pinkB0 + white * 0.0990460f;
+                ch.pinkB1 = 0.96300f * ch.pinkB1 + white * 0.2965164f;
+                ch.pinkB2 = 0.57000f * ch.pinkB2 + white * 1.0526913f;
+                osc = (ch.pinkB0 + ch.pinkB1 + ch.pinkB2 + white * 0.1848f) * 0.25f;
+                break;
+            case WAVE_MTL: {
+                const double ratios[6] = {1.0, 1.483, 1.932, 2.546, 2.630, 3.897};
+                float sum = 0.0f;
+                for (int i = 0; i < 6; i++) {
+                    ch.metalPhases[i] += inc * ratios[i];
+                    if (ch.metalPhases[i] >= 1.0) ch.metalPhases[i] -= 1.0;
+                    sum += (ch.metalPhases[i] < 0.5) ? 1.0f : -1.0f;
+                }
+                osc = sum / 6.0f;
+                break;
             }
-            osc = sum / 6.0f;
-            break;
         }
+
+        // Искажения
+        int dIdx = ch.getDistIndex();
+        float amt = ch.distAmt;
+        float sig = osc;
+
+        switch (dIdx) {
+            case DIST_DRV: {
+                float drive = 1.0f + amt * 18.0f;
+                sig = std::tanh(sig * drive);
+                break;
+            }
+            case DIST_BIT: {
+                int downsample = 1 + (int)(amt * 38.0f);
+                if (++ch.holdCounter >= downsample) {
+                    ch.holdCounter = 0;
+                    float levels = std::pow(2.0f, 1.5f + (1.0f - amt) * 6.5f);
+                    ch.holdSample = std::round(sig * levels) / levels;
+                }
+                sig = ch.holdSample;
+                break;
+            }
+            case DIST_FLD: {
+                float gain = 1.0f + amt * 6.0f;
+                sig = std::sin(sig * gain * M_PI * 0.5f);
+                break;
+            }
+            case DIST_RNG: {
+                float mod = sig * prevChOut * 2.5f;
+                sig = sig * (1.0f - amt) + mod * amt;
+                break;
+            }
+        }
+
+        // Резонансный State-Variable Low-Pass фильтр с LFO и огибающей
+        float cutNorm = std::clamp(ch.cutoff + lfoVal * ch.lfoDepth * 0.45f + ch.trigEnv * 0.25f, 0.03f, 0.96f);
+        float f = 2.0f * std::sin(M_PI * cutNorm * 0.24f);
+        float q = 1.0f - ch.res * 0.92f; // Резонанс от 0 до яркого свиста
+
+        ch.svfLow += f * ch.svfBand;
+        float high = sig - ch.svfLow - q * ch.svfBand;
+        ch.svfBand += f * high;
+        // Мягкое ограничение внутри фильтра от перегрузки на высоком резонансе
+        ch.svfLow = std::tanh(ch.svfLow);
+        ch.svfBand = std::tanh(ch.svfBand);
+
+        drySig = ch.svfLow * ch.vol * env;
     }
 
-    int dIdx = ch.getDistIndex();
-    float amt = ch.distAmt;
-    float sig = osc;
+    // Линия задержки (Delay) — продолжает звучать даже после отпускания триггера/Mute
+    int delaySamples = (ch.getDelayMs() * SAMPLE_RATE) / 1000;
+    delaySamples = std::clamp(delaySamples, 1, MAX_DELAY_SAMPLES - 1);
+    int readIdx = (ch.delayWriteIdx - delaySamples + MAX_DELAY_SAMPLES) % MAX_DELAY_SAMPLES;
+    float delayed = ch.delayBuf[readIdx];
 
-    switch (dIdx) {
-        case DIST_DRV: {
-            float drive = 1.0f + amt * 18.0f;
-            sig = std::tanh(sig * drive);
-            break;
-        }
-        case DIST_BIT: {
-            int downsample = 1 + (int)(amt * 38.0f);
-            if (++ch.holdCounter >= downsample) {
-                ch.holdCounter = 0;
-                float levels = std::pow(2.0f, 1.5f + (1.0f - amt) * 6.5f);
-                ch.holdSample = std::round(sig * levels) / levels;
-            }
-            sig = ch.holdSample;
-            break;
-        }
-        case DIST_FLD: {
-            float gain = 1.0f + amt * 6.0f;
-            sig = std::sin(sig * gain * M_PI * 0.5f);
-            break;
-        }
-        case DIST_RNG: {
-            float mod = sig * prevChOut * 2.5f;
-            sig = sig * (1.0f - amt) + mod * amt;
-            break;
-        }
-    }
+    float fb = ch.delayFb * 0.88f; // Безопасный предел обратной связи
+    ch.delayBuf[ch.delayWriteIdx] = std::tanh(drySig + delayed * fb);
+    ch.delayWriteIdx = (ch.delayWriteIdx + 1) % MAX_DELAY_SAMPLES;
 
-    float cut = std::clamp(ch.cutoff + lfoVal * 0.12f + ch.trigEnv * 0.25f, 0.02f, 0.99f);
-    float alpha = cut * cut;
-    ch.lpState += alpha * (sig - ch.lpState);
-    sig = ch.lpState;
-
-    sig *= ch.vol * env;
-    ch.lastOut = sig;
-    return sig;
+    float outSig = drySig + delayed * ch.delayMix;
+    ch.lastOut = outSig;
+    return outSig;
 }
 
 void renderAudioBuffer(Sint16* out, int frames) {
     float mv = masterVolume.load(std::memory_order_relaxed);
     lockDSP();
     for (int i = 0; i < frames; i++) {
+        // Плавное нарастание громкости при запуске (~1.5 секунды)
+        if (startupFadeGain < 1.0f) {
+            startupFadeGain += 1.0f / (SAMPLE_RATE * 1.5f);
+            if (startupFadeGain > 1.0f) startupFadeGain = 1.0f;
+        }
+
         float c0 = processChannel(channels[0], channels[2].lastOut);
         float c1 = processChannel(channels[1], c0);
         float c2 = processChannel(channels[2], c1);
 
         float mix = std::tanh((c0 + c1 + c2) * 0.85f);
-        Sint16 sample = (Sint16)(mix * mv * 30000.0f);
+        Sint16 sample = (Sint16)(mix * mv * startupFadeGain * 30000.0f);
         out[i * 2]     = sample;
         out[i * 2 + 1] = sample;
 
         if (i % 4 == 0) {
-            scopeBuffer[scopeWriteIdx] = mix;
+            scopeBuffer[scopeWriteIdx] = mix * startupFadeGain;
             scopeWriteIdx = (scopeWriteIdx + 1) % SCREEN_W;
         }
     }
@@ -353,30 +493,30 @@ void drawKnob(SDL_Surface* s, int cx, int cy, float val, const char* label, cons
     Uint32 lblCol = selected ? 0xFFFFFFFF : (channelActive ? 0xFF9EA4B3 : 0xFF555966);
 
     if (selected) {
-        drawRectOutline(s, cx - 44, cy - 38, 88, 82, activeCol);
-        drawFillRect(s, cx - 44, cy - 38, 88, 12, activeCol);
+        drawRectOutline(s, cx - 44, cy - 36, 88, 78, activeCol);
+        drawFillRect(s, cx - 44, cy - 36, 88, 12, activeCol);
         lblCol = 0xFF111215;
     }
 
-    drawTextCentered(s, cx, cy - 35, label, lblCol, 1);
-    drawArc(s, cx, cy, 22, -135.0f, 135.0f, bgArcCol, 2);
+    drawTextCentered(s, cx, cy - 33, label, lblCol, 1);
+    drawArc(s, cx, cy, 21, -135.0f, 135.0f, bgArcCol, 2);
 
     float endAngle = -135.0f + val * 270.0f;
     if (val > 0.01f) {
-        drawArc(s, cx, cy, 22, -135.0f, endAngle, activeCol, 3);
+        drawArc(s, cx, cy, 21, -135.0f, endAngle, activeCol, 3);
     }
 
-    drawCircle(s, cx, cy, 16, selected ? 0xFF282C37 : 0xFF1A1C23);
-    drawCircle(s, cx, cy, 15, 0xFF2E323E);
+    drawCircle(s, cx, cy, 15, selected ? 0xFF282C37 : 0xFF1A1C23);
+    drawCircle(s, cx, cy, 14, 0xFF2E323E);
 
     float radA = (endAngle - 90.0f) * M_PI / 180.0f;
     int x0 = cx + (int)(std::cos(radA) * 5);
     int y0 = cy + (int)(std::sin(radA) * 5);
-    int x1 = cx + (int)(std::cos(radA) * 15);
-    int y1 = cy + (int)(std::sin(radA) * 15);
+    int x1 = cx + (int)(std::cos(radA) * 14);
+    int y1 = cy + (int)(std::sin(radA) * 14);
     drawLine(s, x0, y0, x1, y1, selected ? 0xFFFFFFFF : activeCol);
 
-    drawTextCentered(s, cx, cy + 28, valText, selected ? 0xFFFFFFFF : textCol, 1);
+    drawTextCentered(s, cx, cy + 26, valText, selected ? 0xFFFFFFFF : textCol, 1);
 }
 
 void drawTopButton(SDL_Surface* s, int x, int y, int w, int h, const char* title, Uint32 ledColor, bool focused, int flashFrames) {
@@ -399,7 +539,7 @@ void drawTopButton(SDL_Surface* s, int x, int y, int w, int h, const char* title
     drawRectOutline(s, x, y + offsetY, w, h, borderCol);
 
     Uint32 dotCol = (flashFrames > 0) ? 0xFF111215 : (focused ? ledColor : 0xFF4B5262);
-    drawFillRect(s, x + 7, y + offsetY + (h / 2) - 2, 4, 4, dotCol);
+    drawFillRect(s, x + 6, y + offsetY + (h / 2) - 2, 4, 4, dotCol);
 
     drawTextCentered(s, x + w / 2 + 4, y + offsetY + (h / 2) - 3, title, txtCol, 1);
 }
@@ -410,34 +550,31 @@ int main(int argc, char* argv[]) {
 
     std::srand((unsigned int)std::time(nullptr));
 
-    printf("[INIT] STARTING NOISEBRICK...\n");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) != 0) {
-        printf("[INIT] SDL_Init FAILED: %s\n", SDL_GetError());
         return 1;
     }
     SDL_ShowCursor(SDL_DISABLE);
     SDL_JoystickEventState(SDL_ENABLE);
 
     SDL_Joystick* joy = nullptr;
-    int numJoys = SDL_NumJoysticks();
-    if (numJoys > 0) {
+    if (SDL_NumJoysticks() > 0) {
         joy = SDL_JoystickOpen(0);
-        printf("[JOY] OPENED: %s (BTNS:%d HATS:%d)\n",
-               SDL_JoystickName(0),
-               SDL_JoystickNumButtons(joy),
-               SDL_JoystickNumHats(joy));
-    } else {
-        printf("[JOY] NO JOYSTICKS FOUND\n");
     }
 
     SDL_Surface* screen = SDL_SetVideoMode(SCREEN_W, SCREEN_H, 32, SDL_SWSURFACE);
     if (!screen) {
-        printf("[INIT] SDL_SetVideoMode FAILED: %s\n", SDL_GetError());
         SDL_Quit();
         return 1;
     }
 
     for (int i = 0; i < 3; i++) channels[i].init(i);
+    loadConfig();
+    loadPresetsFromFile();
+
+    // Если первый пресет сохранён — загружаем его при старте
+    if (presets[0].used) {
+        for (int i = 0; i < 3; i++) channels[i].fromPreset(presets[0].ch[i]);
+    }
 
     const Uint32 chColors[3] = { 0xFF00E5FF, 0xFFFFB300, 0xFFFF4081 };
     const Uint32 bgCol = 0xFF111215;
@@ -445,12 +582,16 @@ int main(int argc, char* argv[]) {
     const Uint32 bgArcCol = 0xFF2A2E39;
     const Uint32 textCol = 0xFFB8BECA;
 
-    // curRow == -1: верхняя панель (topBtnIdx 0 = DEBUG, 1 = RANDOM [Y])
+    // curRow: -1 = верхняя панель (topBtnIdx: 0=DEBUG, 1=PRESET, 2=RANDOM)
+    // curRow: 0..2 = крутилки
+    // curRow: 3 = нижние квадратики пейджинга канала
     int curCol = 0;
     int curRow = 0;
-    int topBtnIdx = 1;
+    int topBtnIdx = 2;
+
     int rndFlashFrames = 0;
     int dbgFlashFrames = 0;
+    int pstFlashFrames = 0;
 
     bool debugMode = false;
     int lastBtnCode = -1;
@@ -470,21 +611,33 @@ int main(int argc, char* argv[]) {
     SDL_Event ev;
 
     auto adjustParam = [&](float delta) {
-        if (curRow < 0) return;
+        if (curRow < 0 || curRow > 2) return;
         int chIdx = curCol / 2;
         int subCol = curCol % 2;
         int paramIdx = curRow * 2 + subCol;
         SynthChannel& ch = channels[chIdx];
 
         float* target = nullptr;
-        switch (paramIdx) {
-            case 0: target = &ch.wave; break;
-            case 1: target = &ch.freq; break;
-            case 2: target = &ch.distType; break;
-            case 3: target = &ch.distAmt; break;
-            case 4: target = &ch.cutoff; break;
-            case 5: target = &ch.vol; break;
+        if (ch.page == 0) {
+            switch (paramIdx) {
+                case 0: target = &ch.wave; break;
+                case 1: target = &ch.freq; break;
+                case 2: target = &ch.distType; break;
+                case 3: target = &ch.distAmt; break;
+                case 4: target = &ch.cutoff; break;
+                case 5: target = &ch.vol; break;
+            }
+        } else {
+            switch (paramIdx) {
+                case 0: target = &ch.res; break;
+                case 1: target = &ch.lfoRate; break;
+                case 2: target = &ch.lfoDepth; break;
+                case 3: target = &ch.delayTime; break;
+                case 4: target = &ch.delayFb; break;
+                case 5: target = &ch.delayMix; break;
+            }
         }
+
         if (target) {
             lockDSP();
             *target = std::clamp(*target + delta, 0.0f, 1.0f);
@@ -494,11 +647,17 @@ int main(int argc, char* argv[]) {
 
     auto randomizeChannel = [&](int idx) {
         lockDSP();
-        channels[idx].wave     = (float)rand() / (float)RAND_MAX;
-        channels[idx].freq     = (float)rand() / (float)RAND_MAX;
-        channels[idx].distType = (float)rand() / (float)RAND_MAX;
-        channels[idx].distAmt  = 0.15f + 0.85f * ((float)rand() / (float)RAND_MAX);
-        channels[idx].cutoff   = 0.20f + 0.80f * ((float)rand() / (float)RAND_MAX);
+        channels[idx].wave      = (float)rand() / (float)RAND_MAX;
+        channels[idx].freq      = (float)rand() / (float)RAND_MAX;
+        channels[idx].distType  = (float)rand() / (float)RAND_MAX;
+        channels[idx].distAmt   = 0.15f + 0.85f * ((float)rand() / (float)RAND_MAX);
+        channels[idx].cutoff    = 0.20f + 0.80f * ((float)rand() / (float)RAND_MAX);
+        channels[idx].res       = 0.10f + 0.75f * ((float)rand() / (float)RAND_MAX);
+        channels[idx].lfoRate   = (float)rand() / (float)RAND_MAX;
+        channels[idx].lfoDepth  = ((float)rand() / (float)RAND_MAX) * 0.8f;
+        channels[idx].delayTime = 0.10f + 0.70f * ((float)rand() / (float)RAND_MAX);
+        channels[idx].delayFb   = 0.15f + 0.55f * ((float)rand() / (float)RAND_MAX);
+        // channels[idx].vol и delayMix не завышаем случайно, чтобы не перегрузить микс
         unlockDSP();
     };
 
@@ -507,34 +666,75 @@ int main(int argc, char* argv[]) {
         rndFlashFrames = 10;
     };
 
-    auto moveLeft  = [&]() {
-        if (curRow == -1) topBtnIdx = 0;
-        else curCol = (curCol + 5) % 6;
+    auto loadPresetSlot = [&](int slot) {
+        currentPresetIdx = (slot + NUM_PRESETS) % NUM_PRESETS;
+        if (presets[currentPresetIdx].used) {
+            lockDSP();
+            for (int i = 0; i < 3; i++) {
+                channels[i].fromPreset(presets[currentPresetIdx].ch[i]);
+            }
+            unlockDSP();
+            pushDebugLog("[PRESET] LOADED P" + std::to_string(currentPresetIdx + 1));
+        }
     };
+
+    auto savePresetSlot = [&](int slot) {
+        lockDSP();
+        presets[slot].used = true;
+        for (int i = 0; i < 3; i++) {
+            presets[slot].ch[i] = channels[i].toPreset();
+        }
+        unlockDSP();
+        savePresetsToFile();
+        pstFlashFrames = 12;
+        pushDebugLog("[PRESET] SAVED TO P" + std::to_string(slot + 1));
+    };
+
+    auto moveLeft = [&]() {
+        if (curRow == -1) {
+            if (topBtnIdx == 1) {
+                loadPresetSlot(currentPresetIdx - 1);
+            } else {
+                topBtnIdx = (topBtnIdx + 2) % 3;
+            }
+        } else {
+            curCol = (curCol + 5) % 6;
+        }
+    };
+
     auto moveRight = [&]() {
-        if (curRow == -1) topBtnIdx = 1;
-        else curCol = (curCol + 1) % 6;
+        if (curRow == -1) {
+            if (topBtnIdx == 1) {
+                loadPresetSlot(currentPresetIdx + 1);
+            } else {
+                topBtnIdx = (topBtnIdx + 1) % 3;
+            }
+        } else {
+            curCol = (curCol + 1) % 6;
+        }
     };
-    auto moveUp    = [&]() {
+
+    auto moveUp = [&]() {
         if (curRow == 0) {
             curRow = -1;
-            topBtnIdx = (curCol < 3) ? 0 : 1;
+            topBtnIdx = (curCol < 2) ? 0 : (curCol < 4 ? 1 : 2);
         } else if (curRow > 0) {
             curRow--;
         } else {
-            curRow = 2;
+            curRow = 3; // На квадратики пейджинга внизу
         }
     };
-    auto moveDown  = [&]() {
-        if (curRow < 2) curRow++;
-        else {
+
+    auto moveDown = [&]() {
+        if (curRow < 3) {
+            curRow++;
+        } else {
             curRow = -1;
-            topBtnIdx = (curCol < 3) ? 0 : 1;
+            topBtnIdx = (curCol < 2) ? 0 : (curCol < 4 ? 1 : 2);
         }
     };
 
     while (running.load()) {
-        // Запуск вывода звука через системный aplay (встроен в GarlicOS)
         if (!audioStarted && frameCounter == 3) {
             const char* cmds[] = {
                 "aplay -q -t raw -f S16_LE -r 44100 -c 2 -D default",
@@ -548,7 +748,6 @@ int main(int argc, char* argv[]) {
             for (int c = 0; c < 3; c++) {
                 pipe = popen(cmds[c], "w");
                 if (pipe) {
-                    // Тестовая запись тишины для проверки живости пайпа
                     Sint16 testBuf[256] = {0};
                     if (fwrite(testBuf, sizeof(Sint16), 256, pipe) == 256 && fflush(pipe) == 0) {
                         chosen = c;
@@ -586,16 +785,22 @@ int main(int argc, char* argv[]) {
             if (ev.type == SDL_QUIT) running.store(false);
 
             if (ev.type == SDL_JOYHATMOTION) {
-                char buf[64];
-                std::snprintf(buf, sizeof(buf), "[HAT] HAT=%d VAL=%d", (int)ev.jhat.hat, (int)ev.jhat.value);
-                lastEventStr = buf;
-                pushDebugLog(buf);
-
+                bool selectHeld = (joy && SDL_JoystickGetButton(joy, JOY_SELECT));
                 if (!debugMode) {
-                    if (ev.jhat.value & SDL_HAT_LEFT)  moveLeft();
-                    if (ev.jhat.value & SDL_HAT_RIGHT) moveRight();
-                    if (ev.jhat.value & SDL_HAT_UP)    moveUp();
-                    if (ev.jhat.value & SDL_HAT_DOWN)  moveDown();
+                    if (selectHeld) {
+                        // Быстрая навигация по пресетам (Select + Влево/Вправо) и страницам (Select + Вверх/Вниз)
+                        if (ev.jhat.value & SDL_HAT_LEFT)  loadPresetSlot(currentPresetIdx - 1);
+                        if (ev.jhat.value & SDL_HAT_RIGHT) loadPresetSlot(currentPresetIdx + 1);
+                        if ((ev.jhat.value & SDL_HAT_UP) || (ev.jhat.value & SDL_HAT_DOWN)) {
+                            int chIdx = curCol / 2;
+                            channels[chIdx].page = 1 - channels[chIdx].page;
+                        }
+                    } else {
+                        if (ev.jhat.value & SDL_HAT_LEFT)  moveLeft();
+                        if (ev.jhat.value & SDL_HAT_RIGHT) moveRight();
+                        if (ev.jhat.value & SDL_HAT_UP)    moveUp();
+                        if (ev.jhat.value & SDL_HAT_DOWN)  moveDown();
+                    }
                 }
             }
 
@@ -607,6 +812,16 @@ int main(int argc, char* argv[]) {
                 lastEventStr = buf;
                 pushDebugLog(buf);
 
+                bool selectHeld = (joy && SDL_JoystickGetButton(joy, JOY_SELECT));
+
+                // Вызов/закрытие DEBUG по сочетанию SELECT + VOL+
+                if (selectHeld && code == JOY_VOL_UP) {
+                    debugMode = !debugMode;
+                    dbgFlashFrames = 8;
+                    pushDebugLog(debugMode ? "[DEBUG] OPENED VIA SEL+VOL+" : "[DEBUG] CLOSED VIA SEL+VOL+");
+                    continue;
+                }
+
                 if (debugMode) {
                     if (code == JOY_A) {
                         debugMode = false;
@@ -615,32 +830,53 @@ int main(int argc, char* argv[]) {
                         lockDSP();
                         channels[0].active = true;
                         channels[0].wave = 0.05f;
-                        channels[0].freq = 0.56f; // ~440 Hz
+                        channels[0].freq = 0.56f;
                         channels[0].vol = 0.85f;
                         channels[0].cutoff = 0.95f;
                         unlockDSP();
                         pushDebugLog("[DEBUG] TEST TONE 440HZ TRIGGERED");
-                    } else if (joy && SDL_JoystickGetButton(joy, JOY_SELECT) && SDL_JoystickGetButton(joy, JOY_START)) {
+                    } else if (selectHeld && code == JOY_START) {
                         running.store(false);
                     }
                 } else {
                     int chIdx = curCol / 2;
-                    bool selectHeld = (joy && SDL_JoystickGetButton(joy, JOY_SELECT));
                     float step = selectHeld ? 0.12f : 0.02f;
 
+                    // Сохранение пресета по Select + Y
+                    if (selectHeld && code == JOY_Y) {
+                        savePresetSlot(currentPresetIdx);
+                        continue;
+                    }
+
+                    // Переключение страницы канала по Select + A
+                    if (selectHeld && code == JOY_A) {
+                        channels[chIdx].page = 1 - channels[chIdx].page;
+                        continue;
+                    }
+
                     switch (code) {
-                        case JOY_L1: adjustParam(-step); break;
-                        case JOY_R1: adjustParam(+step); break;
+                        case JOY_L1:
+                            if (curRow == -1 && topBtnIdx == 1) loadPresetSlot(currentPresetIdx - 1);
+                            else adjustParam(-step);
+                            break;
+                        case JOY_R1:
+                            if (curRow == -1 && topBtnIdx == 1) loadPresetSlot(currentPresetIdx + 1);
+                            else adjustParam(+step);
+                            break;
 
                         case JOY_A:
                             if (curRow == -1) {
                                 if (topBtnIdx == 0) {
                                     debugMode = true;
                                     dbgFlashFrames = 8;
-                                    pushDebugLog("[DEBUG] OPENED");
+                                } else if (topBtnIdx == 1) {
+                                    loadPresetSlot(currentPresetIdx + 1);
                                 } else {
                                     triggerRandomAll();
                                 }
+                            } else if (curRow == 3) {
+                                // Переключение страницы по нажатию на нижние квадратики
+                                channels[chIdx].page = 1 - channels[chIdx].page;
                             } else {
                                 lockDSP();
                                 channels[chIdx].active = !channels[chIdx].active;
@@ -662,11 +898,13 @@ int main(int argc, char* argv[]) {
                         case JOY_VOL_UP: {
                             float mv = std::clamp(masterVolume.load() + MASTER_VOLUME_STEP, 0.0f, 1.0f);
                             masterVolume.store(mv);
+                            saveConfig();
                             break;
                         }
                         case JOY_VOL_DOWN: {
                             float mv = std::clamp(masterVolume.load() - MASTER_VOLUME_STEP, 0.0f, 1.0f);
                             masterVolume.store(mv);
+                            saveConfig();
                             break;
                         }
                         case JOY_MENU:
@@ -679,31 +917,28 @@ int main(int argc, char* argv[]) {
                     }
                 }
             }
-
-            if (ev.type == SDL_JOYBUTTONUP) {
-                char buf[64];
-                std::snprintf(buf, sizeof(buf), "[BTN UP]   CODE = %d", (int)ev.jbutton.button);
-                pushDebugLog(buf);
-            }
         }
 
         if (rndFlashFrames > 0) rndFlashFrames--;
         if (dbgFlashFrames > 0) dbgFlashFrames--;
+        if (pstFlashFrames > 0) pstFlashFrames--;
 
         // --- Рендеринг ---
         SDL_LockSurface(screen);
         drawFillRect(screen, 0, 0, SCREEN_W, SCREEN_H, bgCol);
 
-        int scopeH = 115;
+        int scopeH = 112;
         drawRectOutline(screen, 10, 8, SCREEN_W - 20, scopeH, gridCol);
         drawLine(screen, 11, 8 + scopeH / 2, SCREEN_W - 11, 8 + scopeH / 2, 0xFF1A1D24);
-        drawTextCentered(screen, 68, 15, "NOISEBRICK // 3CH", 0xFF6B7280, 1);
+
+        // Заголовок проекта ярко-белым цветом
+        drawTextCentered(screen, 72, 15, "NOISEBRICK // 3CH", 0xFFFFFFFF, 1);
 
         {
             float mv = masterVolume.load();
-            char volStr[16];
+            char volStr[24];
             std::snprintf(volStr, sizeof(volStr), "VOL %d%%", (int)(mv * 100.0f + 0.5f));
-            drawTextCentered(screen, 68, 26, volStr, 0xFF6B7280, 1);
+            drawTextCentered(screen, 72, 26, volStr, 0xFF9EA4B3, 1);
         }
 
         int prevX = 12;
@@ -717,13 +952,21 @@ int main(int argc, char* argv[]) {
             prevX = x; prevY = y;
         }
 
-        drawTopButton(screen, SCREEN_W - 196, 13, 74, 22, "DEBUG", 0xFFFFB300,
+        // Верхние кнопки: DEBUG | < P01 > | RANDOM [Y]
+        drawTopButton(screen, SCREEN_W - 278, 13, 68, 22, "DEBUG", 0xFFFFB300,
                       (curRow == -1 && topBtnIdx == 0), dbgFlashFrames);
+
+        char presetLabel[24];
+        std::snprintf(presetLabel, sizeof(presetLabel), "< P%02d%s >",
+                      currentPresetIdx + 1, presets[currentPresetIdx].used ? "*" : "");
+        drawTopButton(screen, SCREEN_W - 204, 13, 84, 22, presetLabel, 0xFF10B981,
+                      (curRow == -1 && topBtnIdx == 1), pstFlashFrames);
+
         drawTopButton(screen, SCREEN_W - 114, 13, 98, 22, "RANDOM [Y]", 0xFF00E5FF,
-                      (curRow == -1 && topBtnIdx == 1), rndFlashFrames);
+                      (curRow == -1 && topBtnIdx == 2), rndFlashFrames);
 
         if (debugMode) {
-            int boxX = 16, boxY = 132, boxW = SCREEN_W - 32, boxH = SCREEN_H - 158;
+            int boxX = 16, boxY = 128, boxW = SCREEN_W - 32, boxH = SCREEN_H - 152;
             drawFillRect(screen, boxX, boxY, boxW, boxH, 0xFF161920);
             drawRectOutline(screen, boxX, boxY, boxW, boxH, 0xFFFFB300);
             drawFillRect(screen, boxX, boxY, boxW, 18, 0xFFFFB300);
@@ -744,7 +987,7 @@ int main(int argc, char* argv[]) {
             std::snprintf(infoLine3, sizeof(infoLine3), "LAST BUTTON CODE: %d   (%s)", lastBtnCode, lastEventStr.c_str());
             drawTextLeft(screen, boxX + 12, boxY + 54, infoLine3, 0xFFFF4081, 1);
 
-            drawTextLeft(screen, boxX + 12, boxY + 72, "PRESS ORDER: L1 -> R1 -> L2 -> R2 -> VOL+ -> VOL- -> SEL -> START -> MENU", 0xFF9EA4B3, 1);
+            drawTextLeft(screen, boxX + 12, boxY + 72, "SHORTCUTS: SEL+Y:SAVE PRESET | SEL+A:PAGE | SEL+VOL+:DEBUG", 0xFF9EA4B3, 1);
             drawLine(screen, boxX + 10, boxY + 84, boxX + boxW - 10, boxY + 84, 0xFF2A2E39);
 
             int logY = boxY + 92;
@@ -753,12 +996,12 @@ int main(int argc, char* argv[]) {
             }
 
             drawTextCentered(screen, SCREEN_W / 2, boxY + boxH - 16,
-                             "[B]: TEST 440HZ TONE   |   [A]: CLOSE DEBUG   |   [SEL+START]: EXIT APP",
+                             "[B]: TEST 440HZ TONE   |   [A / SEL+VOL+]: CLOSE DEBUG   |   [MENU]: EXIT",
                              0xFFFFB300, 1);
         } else {
             int colW = (SCREEN_W - 20) / 3;
-            int topY = 130;
-            int bottomY = SCREEN_H - 24;
+            int topY = 126;
+            int bottomY = SCREEN_H - 22;
 
             for (int c = 0; c < 3; c++) {
                 int x0 = 10 + c * colW;
@@ -768,7 +1011,7 @@ int main(int argc, char* argv[]) {
                 drawRectOutline(screen, x0 + 2, topY, colW - 4, bottomY - topY, gridCol);
 
                 char header[32];
-                std::snprintf(header, sizeof(header), "CH %d [%s]", c + 1, ch.active ? "ON" : "MUTE");
+                std::snprintf(header, sizeof(header), "CH %d [%s] P%d", c + 1, ch.active ? "ON" : "MUTE", ch.page + 1);
                 if (ch.active) {
                     drawFillRect(screen, x0 + 2, topY, colW - 4, 16, accent);
                     drawTextCentered(screen, x0 + colW / 2, topY + 5, header, 0xFF111215, 1);
@@ -777,32 +1020,80 @@ int main(int argc, char* argv[]) {
                 }
 
                 char valStr[6][16];
-                std::snprintf(valStr[0], 16, "%s", WAVE_NAMES[ch.getWaveIndex()]);
-                std::snprintf(valStr[1], 16, "%d HZ", (int)ch.getFreqHz());
-                std::snprintf(valStr[2], 16, "%s", DIST_NAMES[ch.getDistIndex()]);
-                std::snprintf(valStr[3], 16, "%d%%", (int)(ch.distAmt * 100));
-                std::snprintf(valStr[4], 16, "%d%%", (int)(ch.cutoff * 100));
-                std::snprintf(valStr[5], 16, "%d%%", (int)(ch.vol * 100));
+                const char* labels[6];
+                float vals[6];
 
-                const char* labels[6] = { "WAVE", "FREQ", "TYPE", "DIST", "CUT", "VOL" };
-                float vals[6] = { ch.wave, ch.freq, ch.distType, ch.distAmt, ch.cutoff, ch.vol };
+                if (ch.page == 0) {
+                    labels[0] = "WAVE"; labels[1] = "FREQ";
+                    labels[2] = "TYPE"; labels[3] = "DIST";
+                    labels[4] = "CUT";  labels[5] = "VOL";
+
+                    vals[0] = ch.wave; vals[1] = ch.freq;
+                    vals[2] = ch.distType; vals[3] = ch.distAmt;
+                    vals[4] = ch.cutoff; vals[5] = ch.vol;
+
+                    std::snprintf(valStr[0], 16, "%s", WAVE_NAMES[ch.getWaveIndex()]);
+                    std::snprintf(valStr[1], 16, "%d HZ", (int)ch.getFreqHz());
+                    std::snprintf(valStr[2], 16, "%s", DIST_NAMES[ch.getDistIndex()]);
+                    std::snprintf(valStr[3], 16, "%d%%", (int)(ch.distAmt * 100));
+                    std::snprintf(valStr[4], 16, "%d%%", (int)(ch.cutoff * 100));
+                    std::snprintf(valStr[5], 16, "%d%%", (int)(ch.vol * 100));
+                } else {
+                    labels[0] = "RES";   labels[1] = "LFO-R";
+                    labels[2] = "LFO-D"; labels[3] = "DLY-T";
+                    labels[4] = "DLY-F"; labels[5] = "DLY-M";
+
+                    vals[0] = ch.res; vals[1] = ch.lfoRate;
+                    vals[2] = ch.lfoDepth; vals[3] = ch.delayTime;
+                    vals[4] = ch.delayFb; vals[5] = ch.delayMix;
+
+                    std::snprintf(valStr[0], 16, "%d%%", (int)(ch.res * 100));
+                    std::snprintf(valStr[1], 16, "%.1f HZ", ch.getLfoHz());
+                    std::snprintf(valStr[2], 16, "%d%%", (int)(ch.lfoDepth * 100));
+                    std::snprintf(valStr[3], 16, "%d MS", ch.getDelayMs());
+                    std::snprintf(valStr[4], 16, "%d%%", (int)(ch.delayFb * 100));
+                    std::snprintf(valStr[5], 16, "%d%%", (int)(ch.delayMix * 100));
+                }
 
                 for (int r = 0; r < 3; r++) {
                     for (int sc = 0; sc < 2; sc++) {
                         int pIdx = r * 2 + sc;
                         int kx = x0 + (sc == 0 ? colW / 4 + 2 : (colW * 3) / 4 - 2);
-                        int ky = topY + 62 + r * 95;
-                        bool isSel = (curRow >= 0) && (curCol == c * 2 + sc) && (curRow == r);
+                        int ky = topY + 58 + r * 92;
+                        bool isSel = (curRow >= 0 && curRow <= 2) && (curCol == c * 2 + sc) && (curRow == r);
 
                         drawKnob(screen, kx, ky, vals[pIdx], labels[pIdx], valStr[pIdx],
                                  accent, bgArcCol, textCol, isSel, ch.active);
                     }
                 }
+
+                // Нижние квадратики пейджинга (Страница 1 / Страница 2)
+                int pagY = bottomY - 13;
+                int centerX = x0 + colW / 2;
+                bool pagFocused = (curRow == 3) && ((curCol / 2) == c);
+
+                if (pagFocused) {
+                    drawRectOutline(screen, centerX - 18, pagY - 3, 36, 12, 0xFFFFFFFF);
+                }
+
+                // Квадратик 1
+                if (ch.page == 0) {
+                    drawFillRect(screen, centerX - 12, pagY, 8, 6, accent);
+                } else {
+                    drawRectOutline(screen, centerX - 12, pagY, 8, 6, 0xFF6B7280);
+                }
+
+                // Квадратик 2
+                if (ch.page == 1) {
+                    drawFillRect(screen, centerX + 4, pagY, 8, 6, accent);
+                } else {
+                    drawRectOutline(screen, centerX + 4, pagY, 8, 6, 0xFF6B7280);
+                }
             }
         }
 
-        drawTextCentered(screen, SCREEN_W / 2, SCREEN_H - 15,
-                         "DPAD:NAV  L1/R1:FINE  SEL+L1/R1:FAST  A:MUTE  B:TRIG  X:RND-CH  Y:RND-ALL  MENU:EXIT",
+        drawTextCentered(screen, SCREEN_W / 2, SCREEN_H - 14,
+                         "SEL+A:PAGE  SEL+Y:SAVE-PST  SEL+DPAD:PST  A:MUTE  B:TRIG  X:RND-CH  Y:RND-ALL",
                          0xFF6B7280, 1);
 
         SDL_UnlockSurface(screen);
@@ -810,6 +1101,7 @@ int main(int argc, char* argv[]) {
         SDL_Delay(16);
     }
 
+    saveConfig();
     SDL_Delay(60);
     if (joy) SDL_JoystickClose(joy);
     SDL_Quit();
