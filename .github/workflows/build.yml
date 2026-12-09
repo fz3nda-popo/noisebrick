@@ -40,10 +40,18 @@ jobs:
           echo "OK: joystick symbols present."
           # 2. Собираем полностью автономный бинарник NoiseBrick
           mkdir -p out/NoiseBrick
+          # ВАЖНО: без -static. Полностью статический бинарник не может делать
+          # dlopen() shared-библиотек в рантайме, а ALSA-бэкенд SDL1.2 именно
+          # так подгружает libasound.so.2 — со -static это давало
+          # "No available audio device" даже при явном SDL_AUDIODRIVER=alsa.
+          # SDL (.a) и C++ рантайм линкуем статически (не зависим от версии
+          # libstdc++ на устройстве), а libc/libdl/libpthread/libm оставляем
+          # динамическими — это и есть то, что нужно dlopen'у.
           arm-linux-gnueabihf-g++ -O3 -std=c++17 -march=armv7-a -mfpu=neon -mfloat-abi=hard \
             main.cpp -o out/NoiseBrick/NoiseBrick \
             -Isysroot/include -Lsysroot/lib \
-            -lSDL -lpthread -lm -ldl -static
+            -lSDL -lpthread -lm -ldl \
+            -static-libgcc -static-libstdc++
           # 3. Создаем скрипт запуска с выводом экрана через fbcon
           cat << 'EOF' > out/NoiseBrick.sh
           #!/bin/sh
