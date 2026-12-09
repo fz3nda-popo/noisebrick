@@ -564,10 +564,10 @@ int main(int argc, char* argv[]) {
         int prevY = 8 + scopeH / 2;
         for (int x = 12; x < SCREEN_W - 12; x++) {
             int idx = (scopeWriteIdx + x) % SCREEN_W;
-            float s = scopeBuffer[idx];
-            int y = (8 + scopeH / 2) - (int)(s * (scopeH * 0.42f));
+            float valS = scopeBuffer[idx];
+            int y = (8 + scopeH / 2) - (int)(valS * (scopeH * 0.42f));
             y = std::clamp(y, 10, 8 + scopeH - 2);
-            drawLine(s, prevX, prevY, x, y, 0xFFE5E7EB);
+            drawLine(screen, prevX, prevY, x, y, 0xFFE5E7EB);
             prevX = x; prevY = y;
         }
 
