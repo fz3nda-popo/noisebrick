@@ -11,28 +11,28 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-// Настройки экрана RG35XX
 const int SCREEN_W = 640;
 const int SCREEN_H = 480;
 const int SAMPLE_RATE = 44100;
-const int BUFFER_SIZE = 512;
+const int BUFFER_SIZE = 2048; // Оптимальный размер буфера для ATM7039S (без зависаний)
 
-// Кнопки RG35XX в GarlicOS (SDL 1.2 Keycodes)
-enum RGButton {
-    BTN_UP      = SDLK_UP,
-    BTN_DOWN    = SDLK_DOWN,
-    BTN_LEFT    = SDLK_LEFT,
-    BTN_RIGHT   = SDLK_RIGHT,
-    BTN_A       = SDLK_LCTRL,
-    BTN_B       = SDLK_LALT,
-    BTN_X       = SDLK_SPACE,
-    BTN_Y       = SDLK_LSHIFT,
-    BTN_L1      = SDLK_e,
-    BTN_R1      = SDLK_t,
-    BTN_L2      = SDLK_TAB,
-    BTN_R2      = SDLK_BACKSPACE,
-    BTN_START   = SDLK_RETURN,
-    BTN_SELECT  = SDLK_RCTRL
+// Стандартная карта кнопок джойстика RG35XX в GarlicOS
+enum RGJoyButton {
+    JOY_B      = 0,
+    JOY_A      = 1,
+    JOY_Y      = 2,
+    JOY_X      = 3,
+    JOY_L1     = 4,
+    JOY_R1     = 5,
+    JOY_L2     = 6,
+    JOY_R2     = 7,
+    JOY_SELECT = 8,
+    JOY_START  = 9,
+    JOY_MENU   = 10,
+    JOY_UP     = 11,
+    JOY_DOWN   = 12,
+    JOY_LEFT   = 13,
+    JOY_RIGHT  = 14
 };
 
 // Компактный встроенный шрифт 5x7 (ASCII 32..95)
@@ -68,15 +68,15 @@ enum DistType { DIST_DRV = 0, DIST_BIT, DIST_FLD, DIST_RNG, DIST_COUNT };
 const char* DIST_NAMES[] = { "DRV", "BIT", "FLD", "RNG" };
 
 struct SynthChannel {
-    float wave;     // Форма волны
-    float freq;     // Частота (25 Гц .. 4000 Гц)
-    float distType; // Алгоритм искажения
-    float distAmt;  // Глубина искажения
-    float cutoff;   // Срез Low-Pass фильтра + LFO
-    float vol;      // Громкость (не меняется при Random)
+    float wave;
+    float freq;
+    float distType;
+    float distAmt;
+    float cutoff;
+    float vol;
 
-    bool active;    // Включен ли канал (Drone)
-    float trigEnv;  // Ударная огибающая (кнопка B)
+    bool active;
+    float trigEnv;
 
     double phase;
     double metalPhases[6];
@@ -125,7 +125,6 @@ SynthChannel channels[3];
 float scopeBuffer[SCREEN_W];
 int scopeWriteIdx = 0;
 
-// Генерация одного аудиосемпла
 float processChannel(SynthChannel& ch, float prevChOut) {
     float env = ch.active ? 1.0f : ch.trigEnv;
     if (ch.trigEnv > 0.0001f) {
@@ -226,19 +225,22 @@ float processChannel(SynthChannel& ch, float prevChOut) {
     return sig;
 }
 
+// Стерео-аудиоколбэк (2 канала S16SYS — стандарт для ATM7039S в GarlicOS)
 void audioCallback(void* userdata, Uint8* stream, int len) {
     Sint16* out = (Sint16*)stream;
-    int samples = len / sizeof(Sint16);
+    int frames = len / (2 * sizeof(Sint16));
 
-    for (int i = 0; i < samples; i++) {
+    for (int i = 0; i < frames; i++) {
         float c0 = processChannel(channels[0], channels[2].lastOut);
         float c1 = processChannel(channels[1], c0);
         float c2 = processChannel(channels[2], c1);
 
         float mix = std::tanh((c0 + c1 + c2) * 0.85f);
-        out[i] = (Sint16)(mix * 32000.0f);
+        Sint16 sample = (Sint16)(mix * 30000.0f);
+        out[i * 2]     = sample; // Left
+        out[i * 2 + 1] = sample; // Right
 
-        if (i % 2 == 0) {
+        if (i % 4 == 0) {
             scopeBuffer[scopeWriteIdx] = mix;
             scopeWriteIdx = (scopeWriteIdx + 1) % SCREEN_W;
         }
@@ -329,7 +331,6 @@ void drawTextCentered(SDL_Surface* s, int cx, int y, const char* str, Uint32 col
     }
 }
 
-// Отрисовка крутилки GrainBrick
 void drawKnob(SDL_Surface* s, int cx, int cy, float val, const char* label, const char* valText,
               Uint32 accentCol, Uint32 bgArcCol, Uint32 textCol, bool selected, bool channelActive) {
     Uint32 activeCol = channelActive ? accentCol : 0xFF555966;
@@ -362,13 +363,11 @@ void drawKnob(SDL_Surface* s, int cx, int cy, float val, const char* label, cons
     drawTextCentered(s, cx, cy + 28, valText, selected ? 0xFFFFFFFF : textCol, 1);
 }
 
-// Отрисовка физической кнопки RANDOM в стиле GrainBrick / OP-1
 void drawRandomButton(SDL_Surface* s, int x, int y, int w, int h, bool focused, int flashFrames) {
     Uint32 fillCol = 0xFF1A1D24;
     Uint32 borderCol = focused ? 0xFFFFFFFF : 0xFF3A3F4D;
     Uint32 txtCol = focused ? 0xFFFFFFFF : 0xFFB8BECA;
 
-    // Вспышка при нажатии
     if (flashFrames > 0) {
         fillCol = 0xFF00E5FF;
         borderCol = 0xFFFFFFFF;
@@ -377,14 +376,12 @@ void drawRandomButton(SDL_Surface* s, int x, int y, int w, int h, bool focused, 
         fillCol = 0xFF282D38;
     }
 
-    // Эффект объемной аппаратной клавиши (тень снизу)
     drawFillRect(s, x, y + 2, w, h, 0xFF0A0B0D);
-    int offsetY = (flashFrames > 0) ? 2 : 0; // Кнопка "утапливается" при срабатывании
+    int offsetY = (flashFrames > 0) ? 2 : 0;
 
     drawFillRect(s, x, y + offsetY, w, h, fillCol);
     drawRectOutline(s, x, y + offsetY, w, h, borderCol);
 
-    // Декоративный индикаторный диод слева внутри кнопки
     Uint32 ledCol = (flashFrames > 0) ? 0xFF111215 : (focused ? 0xFF00E5FF : 0xFF4B5262);
     drawFillRect(s, x + 7, y + offsetY + (h / 2) - 2, 4, 4, ledCol);
 
@@ -394,21 +391,15 @@ void drawRandomButton(SDL_Surface* s, int x, int y, int w, int h, bool focused, 
 int main(int argc, char* argv[]) {
     std::srand((unsigned int)std::time(nullptr));
 
-    SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO);
+    // Инициализируем видео и джойстик
+    SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_AUDIO);
     SDL_ShowCursor(SDL_DISABLE);
+    SDL_JoystickEventState(SDL_ENABLE);
+    SDL_Joystick* joy = SDL_JoystickOpen(0);
+
     SDL_Surface* screen = SDL_SetVideoMode(SCREEN_W, SCREEN_H, 32, SDL_SWSURFACE);
 
     for (int i = 0; i < 3; i++) channels[i].init(i);
-
-    SDL_AudioSpec desired, obtained;
-    desired.freq = SAMPLE_RATE;
-    desired.format = AUDIO_S16SYS;
-    desired.channels = 1;
-    desired.samples = BUFFER_SIZE;
-    desired.callback = audioCallback;
-    desired.userdata = NULL;
-    SDL_OpenAudio(&desired, &obtained);
-    SDL_PauseAudio(0);
 
     const Uint32 chColors[3] = { 0xFF00E5FF, 0xFFFFB300, 0xFFFF4081 };
     const Uint32 bgCol = 0xFF111215;
@@ -416,12 +407,13 @@ int main(int argc, char* argv[]) {
     const Uint32 bgArcCol = 0xFF2A2E39;
     const Uint32 textCol = 0xFFB8BECA;
 
-    // Сетка курсора: curRow == -1 означает фокус на верхней кнопке RANDOM
     int curCol = 0;
     int curRow = 0;
     int rndFlashFrames = 0;
 
     bool running = true;
+    bool audioStarted = false;
+    int frameCounter = 0;
     SDL_Event ev;
 
     auto adjustParam = [&](float delta) {
@@ -451,63 +443,107 @@ int main(int argc, char* argv[]) {
         channels[idx].distType = (float)rand() / (float)RAND_MAX;
         channels[idx].distAmt  = 0.15f + 0.85f * ((float)rand() / (float)RAND_MAX);
         channels[idx].cutoff   = 0.20f + 0.80f * ((float)rand() / (float)RAND_MAX);
-        // channels[idx].vol не меняется
     };
 
     auto triggerRandomAll = [&]() {
-        for (int i = 0; i < 3; i++) {
-            randomizeChannel(i);
-        }
-        rndFlashFrames = 10; // Подсветка кнопки на 10 кадров
+        for (int i = 0; i < 3; i++) randomizeChannel(i);
+        rndFlashFrames = 10;
+    };
+
+    auto moveLeft  = [&]() { if (curRow >= 0) curCol = (curCol + 5) % 6; };
+    auto moveRight = [&]() { if (curRow >= 0) curCol = (curCol + 1) % 6; };
+    auto moveUp    = [&]() {
+        if (curRow == 0) curRow = -1;
+        else if (curRow > 0) curRow--;
+        else curRow = 2;
+    };
+    auto moveDown  = [&]() {
+        if (curRow < 2) curRow++;
+        else curRow = -1;
     };
 
     while (running) {
+        // Запускаем аудио после отрисовки первых 3 кадров (защита от deadlock на ATM7039S)
+        if (!audioStarted && frameCounter == 3) {
+            SDL_AudioSpec desired, obtained;
+            std::memset(&desired, 0, sizeof(desired));
+            desired.freq = SAMPLE_RATE;
+            desired.format = AUDIO_S16SYS;
+            desired.channels = 2; // Стерео для ATM7039S
+            desired.samples = BUFFER_SIZE;
+            desired.callback = audioCallback;
+            desired.userdata = NULL;
+            if (SDL_OpenAudio(&desired, &obtained) == 0) {
+                SDL_PauseAudio(0);
+            }
+            audioStarted = true;
+        }
+        frameCounter++;
+
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) running = false;
-            if (ev.type == SDL_KEYDOWN) {
+
+            // Обработка крестовины через SDL_JOYHATMOTION
+            if (ev.type == SDL_JOYHATMOTION) {
+                if (ev.jhat.value & SDL_HAT_LEFT)  moveLeft();
+                if (ev.jhat.value & SDL_HAT_RIGHT) moveRight();
+                if (ev.jhat.value & SDL_HAT_UP)    moveUp();
+                if (ev.jhat.value & SDL_HAT_DOWN)  moveDown();
+            }
+
+            // Обработка кнопок RG35XX через SDL_JOYBUTTONDOWN
+            if (ev.type == SDL_JOYBUTTONDOWN) {
                 int chIdx = curCol / 2;
-                switch (ev.key.keysym.sym) {
-                    case BTN_LEFT:
-                        if (curRow >= 0) curCol = (curCol + 5) % 6;
-                        break;
-                    case BTN_RIGHT:
-                        if (curRow >= 0) curCol = (curCol + 1) % 6;
-                        break;
-                    case BTN_UP:
-                        if (curRow == 0) curRow = -1; // Переход на кнопку RANDOM
-                        else if (curRow > 0) curRow--;
-                        else curRow = 2; // Зацикливание вниз
-                        break;
-                    case BTN_DOWN:
-                        if (curRow < 2) curRow++;
-                        else curRow = -1; // Зацикливание на кнопку RANDOM
-                        break;
+                switch (ev.jbutton.button) {
+                    case JOY_LEFT:  moveLeft(); break;
+                    case JOY_RIGHT: moveRight(); break;
+                    case JOY_UP:    moveUp(); break;
+                    case JOY_DOWN:  moveDown(); break;
 
-                    case BTN_L1: adjustParam(-0.02f); break;
-                    case BTN_R1: adjustParam(+0.02f); break;
-                    case BTN_L2: adjustParam(-0.12f); break;
-                    case BTN_R2: adjustParam(+0.12f); break;
+                    case JOY_L1: adjustParam(-0.02f); break;
+                    case JOY_R1: adjustParam(+0.02f); break;
+                    case JOY_L2: adjustParam(-0.12f); break;
+                    case JOY_R2: adjustParam(+0.12f); break;
 
-                    case BTN_A:
-                        if (curRow == -1) {
-                            triggerRandomAll();
-                        } else {
-                            channels[chIdx].active = !channels[chIdx].active;
-                        }
+                    case JOY_A:
+                        if (curRow == -1) triggerRandomAll();
+                        else channels[chIdx].active = !channels[chIdx].active;
                         break;
-                    case BTN_B:
+                    case JOY_B:
                         channels[chIdx].trigEnv = 1.0f;
                         break;
-                    case BTN_X: // Рандомизация только выбранного канала
+                    case JOY_X:
                         randomizeChannel(chIdx);
                         rndFlashFrames = 6;
                         break;
-                    case BTN_Y: // Быстрый вызов глобального RANDOM с любой точки экрана
+                    case JOY_Y:
                         triggerRandomAll();
                         break;
-                    case BTN_START:
-                        if (SDL_GetKeyState(NULL)[BTN_SELECT]) running = false;
+                    case JOY_MENU: // Быстрый выход по кнопке MENU в центре консоли
+                        running = false;
                         break;
+                    case JOY_START:
+                        if (joy && SDL_JoystickGetButton(joy, JOY_SELECT)) running = false;
+                        break;
+                    default: break;
+                }
+            }
+
+            // Резервная обработка клавиатуры (для тестов на ПК)
+            if (ev.type == SDL_KEYDOWN) {
+                int chIdx = curCol / 2;
+                switch (ev.key.keysym.sym) {
+                    case SDLK_LEFT:  moveLeft(); break;
+                    case SDLK_RIGHT: moveRight(); break;
+                    case SDLK_UP:    moveUp(); break;
+                    case SDLK_DOWN:  moveDown(); break;
+                    case SDLK_e:     adjustParam(-0.02f); break;
+                    case SDLK_t:     adjustParam(+0.02f); break;
+                    case SDLK_LCTRL: if (curRow == -1) triggerRandomAll(); else channels[chIdx].active = !channels[chIdx].active; break;
+                    case SDLK_LALT:  channels[chIdx].trigEnv = 1.0f; break;
+                    case SDLK_SPACE: randomizeChannel(chIdx); rndFlashFrames = 6; break;
+                    case SDLK_LSHIFT: triggerRandomAll(); break;
+                    case SDLK_ESCAPE: running = false; break;
                     default: break;
                 }
             }
@@ -519,7 +555,6 @@ int main(int argc, char* argv[]) {
         SDL_LockSurface(screen);
         drawFillRect(screen, 0, 0, SCREEN_W, SCREEN_H, bgCol);
 
-        // 1. Верхняя панель: Осциллограф + Физическая кнопка RANDOM
         int scopeH = 115;
         drawRectOutline(screen, 10, 8, SCREEN_W - 20, scopeH, gridCol);
         drawLine(screen, 11, 8 + scopeH / 2, SCREEN_W - 11, 8 + scopeH / 2, 0xFF1A1D24);
@@ -532,14 +567,12 @@ int main(int argc, char* argv[]) {
             float s = scopeBuffer[idx];
             int y = (8 + scopeH / 2) - (int)(s * (scopeH * 0.42f));
             y = std::clamp(y, 10, 8 + scopeH - 2);
-            drawLine(screen, prevX, prevY, x, y, 0xFFE5E7EB);
+            drawLine(s, prevX, prevY, x, y, 0xFFE5E7EB);
             prevX = x; prevY = y;
         }
 
-        // Отрисовка кнопки RANDOM поверх правого верхнего угла панели
         drawRandomButton(screen, SCREEN_W - 114, 13, 98, 22, (curRow == -1), rndFlashFrames);
 
-        // 2. Три колонки каналов
         int colW = (SCREEN_W - 20) / 3;
         int topY = 130;
         int bottomY = SCREEN_H - 24;
@@ -584,9 +617,8 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // 3. Нижняя строка подсказок
         drawTextCentered(screen, SCREEN_W / 2, SCREEN_H - 15,
-                         "DPAD:NAV  L1/R1:FINE  L2/R2:FAST  A:ACT/MUTE  B:TRIG  X:RND-CH  Y:RND-ALL",
+                         "DPAD:NAV  L1/R1:FINE  L2/R2:FAST  A:MUTE  B:TRIG  X:RND-CH  Y:RND-ALL  MENU:EXIT",
                          0xFF6B7280, 1);
 
         SDL_UnlockSurface(screen);
@@ -594,7 +626,8 @@ int main(int argc, char* argv[]) {
         SDL_Delay(16);
     }
 
-    SDL_CloseAudio();
+    if (audioStarted) SDL_CloseAudio();
+    if (joy) SDL_JoystickClose(joy);
     SDL_Quit();
     return 0;
 }
