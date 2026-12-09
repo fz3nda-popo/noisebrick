@@ -14,8 +14,7 @@ jobs:
           set -e
           sudo apt-get update
           sudo apt-get install -y g++-arm-linux-gnueabihf gcc-arm-linux-gnueabihf make autoconf automake libtool
-
-          # 1. Компилируем статическую SDL 1.2 (fbcon + alsa/oss) под armhf
+          # 1. Компилируем статическую SDL 1.2 (fbcon + alsa/oss + joystick) под armhf
           cd SDL-1.2.15
           ./autogen.sh
           CFLAGS="-O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard -fcommon" \
@@ -23,18 +22,28 @@ jobs:
             --disable-shared --enable-static \
             --disable-video-x11 --disable-video-opengl --disable-video-dummy \
             --enable-video-fbcon --enable-alsa --enable-oss \
-            --disable-cdrom --disable-joystick --disable-input-tslib
+            --enable-joystick \
+            --disable-cdrom --disable-input-tslib
           make -j$(nproc)
           make install
           cd ..
-
+          # 1b. Проверяем, что джойстик реально попал в статическую библиотеку —
+          # если configure всё же отключил его (например, из-за отсутствия
+          # linux/joystick.h в toolchain), сборка упадёт здесь явно и с понятной
+          # причиной, а не на линковке NoiseBrick позже.
+          echo "== Checking joystick symbols in libSDL.a =="
+          if ! arm-linux-gnueabihf-nm sysroot/lib/libSDL.a | grep -q "T SDL_JoystickOpen"; then
+            echo "ERROR: SDL_JoystickOpen not found in libSDL.a — joystick support was not built." >&2
+            echo "Check SDL-1.2.15/config.log for 'joystick' to see why configure disabled it." >&2
+            exit 1
+          fi
+          echo "OK: joystick symbols present."
           # 2. Собираем полностью автономный бинарник NoiseBrick
           mkdir -p out/NoiseBrick
           arm-linux-gnueabihf-g++ -O3 -std=c++17 -march=armv7-a -mfpu=neon -mfloat-abi=hard \
             main.cpp -o out/NoiseBrick/NoiseBrick \
             -Isysroot/include -Lsysroot/lib \
             -lSDL -lpthread -lm -ldl -static
-
           # 3. Создаем скрипт запуска с выводом экрана через fbcon
           cat << 'EOF' > out/NoiseBrick.sh
           #!/bin/sh
@@ -51,4 +60,3 @@ jobs:
         with:
           name: NoiseBrick-GarlicOS-APPS
           path: out/
-          
