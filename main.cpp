@@ -6,8 +6,6 @@
 #include <ctime>
 #include <algorithm>
 #include <vector>
-#include <unistd.h>
-#include <fcntl.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -391,16 +389,10 @@ void drawRandomButton(SDL_Surface* s, int x, int y, int w, int h, bool focused, 
 }
 
 int main(int argc, char* argv[]) {
-    // --- Лог-файл для диагностики ---
-    // Стандартный stdout/stderr на этой прошивке никуда не выводится,
-    // поэтому перенаправляем их в файл на карте памяти и отключаем буферизацию,
-    // чтобы строки появлялись в логе даже если процесс потом зависнет.
-    int logfd = open("/mnt/sdcard/noisebrick.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (logfd >= 0) {
-        dup2(logfd, STDOUT_FILENO);
-        dup2(logfd, STDERR_FILENO);
-        close(logfd);
-    }
+    // Лог-файл: запускающий скрипт NoiseBrick.sh уже делает
+    // "./NoiseBrick > log.txt 2>&1", так что свой dup2 внутри кода не нужен —
+    // просто отключаем буферизацию, чтобы строки попадали в log.txt сразу,
+    // а не терялись при зависании/аварийном завершении.
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
