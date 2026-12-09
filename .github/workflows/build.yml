@@ -3,41 +3,55 @@ on: [push]
 jobs:
   build:
     runs-on: ubuntu-latest
-    container:
-      image: debian:buster
     steps:
       - uses: actions/checkout@v4
-      - name: Compile NoiseBrick against GarlicOS native SDL 1.2
+      - uses: actions/checkout@v4
+        with:
+          repository: libsdl-org/SDL-1.2
+          path: SDL-1.2.15
+      - name: Build Static SDL 1.2 & NoiseBrick (ARM Hard-Float)
         run: |
           set -e
-          sed -i 's|deb.debian.org|archive.debian.org|g' /etc/apt/sources.list
-          sed -i 's|security.debian.org|archive.debian.org|g' /etc/apt/sources.list
-          sed -i '/buster-updates/d' /etc/apt/sources.list
+          sudo apt-get update
+          sudo apt-get install -y g++-arm-linux-gnueabihf gcc-arm-linux-gnueabihf make autoconf automake libtool
 
-          dpkg --add-architecture armhf
-          apt-get -o Acquire::Check-Valid-Until=false update
-          apt-get install -y --no-install-recommends \
-            g++-arm-linux-gnueabihf \
-            libsdl1.2-dev:armhf \
-            ca-certificates
+          # 1. Компилируем статическую SDL 1.2 (fbcon + alsa/oss + joystick) под armhf
+          cd SDL-1.2.15
+          ./autogen.sh
+          CFLAGS="-O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard -fcommon" \
+          ./configure --host=arm-linux-gnueabihf --prefix="$(pwd)/../sysroot" \
+            --disable-shared --enable-static \
+            --disable-video-x11 --disable-video-opengl --disable-video-dummy \
+            --enable-video-fbcon --enable-alsa --enable-oss \
+            --enable-joystick \
+            --disable-cdrom --disable-input-tslib
+          make -j$(nproc)
+          make install
+          cd ..
 
+          # 2. Проверяем наличие джойстика в libSDL.a
+          if ! arm-linux-gnueabihf-nm sysroot/lib/libSDL.a | grep -q "T SDL_JoystickOpen"; then
+            echo "ERROR: SDL_JoystickOpen not found in libSDL.a" >&2
+            exit 1
+          fi
+
+          # 3. Собираем полностью автономный статический бинарник (-static)
           mkdir -p out/NoiseBrick
           arm-linux-gnueabihf-g++ -O3 -std=c++17 -march=armv7-a -mfpu=neon -mfloat-abi=hard \
             main.cpp -o out/NoiseBrick/NoiseBrick \
-            -I/usr/include/SDL -lSDL -lpthread -static-libstdc++ -static-libgcc
+            -Isysroot/include -Lsysroot/lib \
+            -lSDL -lpthread -lm -ldl -static
 
+          # 4. Скрипт запуска (пробуем oss/dsp и alsa)
           cat << 'EOF' > out/NoiseBrick.sh
           #!/bin/sh
           progdir=$(dirname "$0")/NoiseBrick
           cd "$progdir"
-          export LD_LIBRARY_PATH="/mnt/mmc/CFW/retroarch/.retroarch/cores:/mnt/mmc/CFW/libs:/usr/lib:/lib:$LD_LIBRARY_PATH"
-          if [ -x /lib/ld-linux-armhf.so.3 ]; then
-            HOME="$progdir" ./NoiseBrick > "$progdir/log.txt" 2>&1
-          elif [ -x /lib/ld-linux.so.3 ]; then
-            HOME="$progdir" /lib/ld-linux.so.3 ./NoiseBrick > "$progdir/log.txt" 2>&1
-          else
-            ls -la /lib/ld* > "$progdir/log.txt" 2>&1
-          fi
+          export SDL_VIDEODRIVER=fbcon
+          export SDL_FBDEV=/dev/fb0
+          export SDL_NOMOUSE=1
+          export SDL_AUDIODRIVER=dsp
+          HOME="$progdir" ./NoiseBrick > "$progdir/log.txt" 2>&1
           EOF
           chmod +x out/NoiseBrick/NoiseBrick out/NoiseBrick.sh
       - name: Upload ready APPS package
