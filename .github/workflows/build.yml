@@ -29,7 +29,7 @@ jobs:
           make install
           cd ..
 
-          # 2. Проверяем наличие джойстика в libSDL.a
+          # 2. Проверяем наличие символов джойстика в libSDL.a
           if ! arm-linux-gnueabihf-nm sysroot/lib/libSDL.a | grep -q "T SDL_JoystickOpen"; then
             echo "ERROR: SDL_JoystickOpen not found in libSDL.a" >&2
             exit 1
@@ -42,7 +42,7 @@ jobs:
             -Isysroot/include -Lsysroot/lib \
             -lSDL -lpthread -lm -ldl -static
 
-          # 4. Скрипт запуска (пробуем oss/dsp и alsa)
+          # 4. Скрипт запуска: перебираем рабочие аудиодрайверы (oss -> dsp -> авто) и логируем /dev/dsp и /dev/snd
           cat << 'EOF' > out/NoiseBrick.sh
           #!/bin/sh
           progdir=$(dirname "$0")/NoiseBrick
@@ -50,8 +50,26 @@ jobs:
           export SDL_VIDEODRIVER=fbcon
           export SDL_FBDEV=/dev/fb0
           export SDL_NOMOUSE=1
-          export SDL_AUDIODRIVER=dsp
+
+          # Включаем аппаратный звук через amixer (если доступен в системе)
+          amixer sset Master unmute >/dev/null 2>&1
+          amixer sset Master 85% >/dev/null 2>&1
+          amixer sset Speaker unmute >/dev/null 2>&1
+          amixer sset Speaker 85% >/dev/null 2>&1
+          amixer sset PCM 85% >/dev/null 2>&1
+
+          # Автовыбор аудиодрайвера (в статической SDL 1.2 на RG35XX первым пробуем oss, если есть /dev/dsp)
+          if [ -c /dev/dsp ]; then
+            export SDL_AUDIODRIVER=oss
+          elif [ -c /dev/sound/dsp ]; then
+            export SDL_AUDIODRIVER=oss
+            export AUDIODEV=/dev/sound/dsp
+          else
+            unset SDL_AUDIODRIVER
+          fi
+
           HOME="$progdir" ./NoiseBrick > "$progdir/log.txt" 2>&1
+          ls -la /dev/dsp* /dev/snd/* >> "$progdir/log.txt" 2>&1
           EOF
           chmod +x out/NoiseBrick/NoiseBrick out/NoiseBrick.sh
       - name: Upload ready APPS package
