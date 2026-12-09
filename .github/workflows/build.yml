@@ -9,40 +9,57 @@ jobs:
         with:
           repository: libsdl-org/SDL-1.2
           path: SDL-1.2.15
-      - name: Build Static SDL 1.2 & NoiseBrick (ARM Hard-Float)
+      - uses: actions/checkout@v4
+        with:
+          repository: alsa-project/alsa-lib
+          ref: v1.2.4
+          path: alsa-lib
+      - name: Build Static ALSA + Static SDL 1.2 & NoiseBrick (ARM Hard-Float)
         run: |
           set -e
           sudo apt-get update
           sudo apt-get install -y g++-arm-linux-gnueabihf gcc-arm-linux-gnueabihf make autoconf automake libtool
 
-          # 1. Компилируем статическую SDL 1.2 (fbcon + alsa/oss + joystick) под armhf
-          cd SDL-1.2.15
-          ./autogen.sh
-          CFLAGS="-O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard -fcommon" \
-          ./configure --host=arm-linux-gnueabihf --prefix="$(pwd)/../sysroot" \
-            --disable-shared --enable-static \
-            --disable-video-x11 --disable-video-opengl --disable-video-dummy \
-            --enable-video-fbcon --enable-alsa --enable-oss \
-            --enable-joystick \
-            --disable-cdrom --disable-input-tslib
+          SYSROOT="$(pwd)/sysroot"
+          mkdir -p "$SYSROOT"
+
+          # 1. Компилируем статическую alsa-lib (libasound.a) для прямого доступа к /dev/snd/pcmC0D0p
+          cd alsa-lib
+          libtoolize --force --copy --automake
+          aclocal
+          autoheader
+          automake --foreign --copy --add-missing
+          autoconf
+          CFLAGS="-O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard" \
+          ./configure --host=arm-linux-gnueabihf --prefix="$SYSROOT" \
+            --enable-static --disable-shared --disable-python --disable-topology --disable-ucm
           make -j$(nproc)
           make install
           cd ..
 
-          # 2. Проверяем наличие символов джойстика в libSDL.a
-          if ! arm-linux-gnueabihf-nm sysroot/lib/libSDL.a | grep -q "T SDL_JoystickOpen"; then
-            echo "ERROR: SDL_JoystickOpen not found in libSDL.a" >&2
-            exit 1
-          fi
+          # 2. Компилируем статическую SDL 1.2 с жестко вшитой ALSA (--disable-alsa-shared)
+          cd SDL-1.2.15
+          ./autogen.sh
+          CFLAGS="-O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard -fcommon -I$SYSROOT/include" \
+          LDFLAGS="-L$SYSROOT/lib" \
+          ./configure --host=arm-linux-gnueabihf --prefix="$SYSROOT" \
+            --disable-shared --enable-static \
+            --disable-video-x11 --disable-video-opengl --disable-video-dummy \
+            --enable-video-fbcon --enable-alsa --disable-alsa-shared \
+            --with-alsa-prefix="$SYSROOT/lib" --with-alsa-inc-prefix="$SYSROOT/include" \
+            --enable-joystick --disable-cdrom --disable-input-tslib
+          make -j$(nproc)
+          make install
+          cd ..
 
-          # 3. Собираем полностью автономный статический бинарник (-static)
+          # 3. Собираем полностью автономный статический бинарник (-static) со встроенной ALSA
           mkdir -p out/NoiseBrick
           arm-linux-gnueabihf-g++ -O3 -std=c++17 -march=armv7-a -mfpu=neon -mfloat-abi=hard \
             main.cpp -o out/NoiseBrick/NoiseBrick \
-            -Isysroot/include -Lsysroot/lib \
-            -lSDL -lpthread -lm -ldl -static
+            -I"$SYSROOT/include" -L"$SYSROOT/lib" \
+            -lSDL -lasound -lpthread -lm -ldl -static
 
-          # 4. Скрипт запуска: перебираем рабочие аудиодрайверы (oss -> dsp -> авто) и логируем /dev/dsp и /dev/snd
+          # 4. Скрипт запуска: принудительно направляем ALSA на аппаратную карту hw:0,0 (/dev/snd/pcmC0D0p)
           cat << 'EOF' > out/NoiseBrick.sh
           #!/bin/sh
           progdir=$(dirname "$0")/NoiseBrick
@@ -50,26 +67,28 @@ jobs:
           export SDL_VIDEODRIVER=fbcon
           export SDL_FBDEV=/dev/fb0
           export SDL_NOMOUSE=1
+          export SDL_AUDIODRIVER=alsa
+          export AUDIODEV=plughw:0,0
 
-          # Включаем аппаратный звук через amixer (если доступен в системе)
+          # На случай отсутствия системного конфига ALSA в uClibc создаем минимальный ~/.asoundrc
+          cat << 'ASOUNDRC' > "$progdir/.asoundrc"
+          pcm.!default {
+              type plug
+              slave.pcm "hw:0,0"
+          }
+          ctl.!default {
+              type hw
+              card 0
+          }
+          ASOUNDRC
+
           amixer sset Master unmute >/dev/null 2>&1
           amixer sset Master 85% >/dev/null 2>&1
           amixer sset Speaker unmute >/dev/null 2>&1
           amixer sset Speaker 85% >/dev/null 2>&1
           amixer sset PCM 85% >/dev/null 2>&1
 
-          # Автовыбор аудиодрайвера (в статической SDL 1.2 на RG35XX первым пробуем oss, если есть /dev/dsp)
-          if [ -c /dev/dsp ]; then
-            export SDL_AUDIODRIVER=oss
-          elif [ -c /dev/sound/dsp ]; then
-            export SDL_AUDIODRIVER=oss
-            export AUDIODEV=/dev/sound/dsp
-          else
-            unset SDL_AUDIODRIVER
-          fi
-
           HOME="$progdir" ./NoiseBrick > "$progdir/log.txt" 2>&1
-          ls -la /dev/dsp* /dev/snd/* >> "$progdir/log.txt" 2>&1
           EOF
           chmod +x out/NoiseBrick/NoiseBrick out/NoiseBrick.sh
       - name: Upload ready APPS package
