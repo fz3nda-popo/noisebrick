@@ -52,6 +52,20 @@ jobs:
           export SDL_VIDEODRIVER=fbcon
           export SDL_FBDEV=/dev/fb0
           export SDL_NOMOUSE=1
+          # Явно задаём аудио-драйвер вместо автодетекта SDL (порядок
+          # auto-detect между oss/alsa не всегда даёт рабочее устройство).
+          # Если звука всё ещё нет, попробуйте заменить alsa на dsp.
+          export SDL_AUDIODRIVER=alsa
+          # На некоторых сборках GarlicOS микшер ALSA по умолчанию замьючен
+          # или выставлен на минимум — на звук приложения это не влияет через
+          # SDL, но физически из динамика ничего не будет слышно. Пытаемся
+          # размьютить и поднять громкость; если amixer/эти контролы
+          # отсутствуют на устройстве, команды просто тихо завершатся ошибкой
+          # и ни на что не повлияют.
+          amixer sset Master unmute >/dev/null 2>&1
+          amixer sset Master 80% >/dev/null 2>&1
+          amixer sset Speaker unmute >/dev/null 2>&1
+          amixer sset Speaker 80% >/dev/null 2>&1
           HOME="$progdir" ./NoiseBrick > "$progdir/log.txt" 2>&1
           EOF
           chmod +x out/NoiseBrick/NoiseBrick out/NoiseBrick.sh
