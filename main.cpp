@@ -6,7 +6,9 @@
 #include <ctime>
 #include <algorithm>
 #include <vector>
-#include <string>
+#include <thread>
+#include <mutex>
+#include <atomic>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -17,22 +19,20 @@ const int SCREEN_H = 480;
 const int SAMPLE_RATE = 44100;
 const int BUFFER_SIZE = 2048;
 
-// Точная карта кнопок джойстика RG35XX (подтверждена замерами на устройстве)
 enum RGJoyButton {
-    JOY_A        = 0,  // В интерфейсе: A = 0
-    JOY_B        = 1,  // В интерфейсе: B = 1
-    JOY_X        = 2,  // В интерфейсе: X = 2
-    JOY_Y        = 3,  // В интерфейсе: Y = 3
-    JOY_L1       = 5,  // В интерфейсе: L1 = 5
-    JOY_R1       = 6,  // В интерфейсе: R1 = 6
-    JOY_SELECT   = 7,  // В интерфейсе: SELECT = 7
-    JOY_START    = 8,  // В интерфейсе: START = 8
-    JOY_MENU     = 9,  // В интерфейсе: MENU = 9
-    JOY_VOL_UP   = 10, // В интерфейсе: VOL+ = 10
-    JOY_VOL_DOWN = 11  // В интерфейсе: VOL- = 11
+    JOY_A        = 0,
+    JOY_B        = 1,
+    JOY_X        = 2,
+    JOY_Y        = 3,
+    JOY_L1       = 5,
+    JOY_R1       = 6,
+    JOY_SELECT   = 7,
+    JOY_START    = 8,
+    JOY_MENU     = 9,
+    JOY_VOL_UP   = 10,
+    JOY_VOL_DOWN = 11
 };
 
-// Компактный встроенный шрифт 5x7 (ASCII 32..95)
 static const uint8_t FONT5X7[][5] = {
     {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},
     {0x14,0x7F,0x14,0x7F,0x14},{0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,0x08,0x64,0x62},
@@ -122,23 +122,13 @@ SynthChannel channels[3];
 float scopeBuffer[SCREEN_W];
 int scopeWriteIdx = 0;
 
+std::mutex audioMtx;
+std::atomic<bool> appRunning{true};
+bool audioActive = false;
+char audioStatusStr[64] = "INIT...";
+
 float masterVolume = 0.8f;
 const float MASTER_VOLUME_STEP = 0.05f;
-
-std::vector<std::string> debugLogs;
-void pushDebugLog(const char* fmt, ...) {
-    char buf[128];
-    va_list args;
-    va_start(args, fmt);
-    std::vsnprintf(buf, sizeof(buf), fmt, args);
-    va_end(args);
-
-    printf("%s\n", buf);
-    debugLogs.push_back(std::string(buf));
-    if (debugLogs.size() > 14) {
-        debugLogs.erase(debugLogs.begin());
-    }
-}
 
 float processChannel(SynthChannel& ch, float prevChOut) {
     float env = ch.active ? 1.0f : ch.trigEnv;
@@ -167,10 +157,18 @@ float processChannel(SynthChannel& ch, float prevChOut) {
     float white = ((float)rand() / (float)RAND_MAX) * 2.0f - 1.0f;
 
     switch (wIdx) {
-        case WAVE_SIN: osc = std::sin(ch.phase * 2.0 * M_PI); break;
-        case WAVE_SAW: osc = (float)(ch.phase * 2.0 - 1.0); break;
-        case WAVE_SQR: osc = (ch.phase < 0.5) ? 1.0f : -1.0f; break;
-        case WAVE_WHT: osc = white; break;
+        case WAVE_SIN:
+            osc = std::sin(ch.phase * 2.0 * M_PI);
+            break;
+        case WAVE_SAW:
+            osc = (float)(ch.phase * 2.0 - 1.0);
+            break;
+        case WAVE_SQR:
+            osc = (ch.phase < 0.5) ? 1.0f : -1.0f;
+            break;
+        case WAVE_WHT:
+            osc = white;
+            break;
         case WAVE_PNK:
             ch.pinkB0 = 0.99765f * ch.pinkB0 + white * 0.0990460f;
             ch.pinkB1 = 0.96300f * ch.pinkB1 + white * 0.2965164f;
@@ -232,10 +230,8 @@ float processChannel(SynthChannel& ch, float prevChOut) {
     return sig;
 }
 
-void audioCallback(void* userdata, Uint8* stream, int len) {
-    Sint16* out = (Sint16*)stream;
-    int frames = len / (2 * sizeof(Sint16));
-
+void generateAudioBuffer(Sint16* out, int frames) {
+    std::lock_guard<std::mutex> lock(audioMtx);
     for (int i = 0; i < frames; i++) {
         float c0 = processChannel(channels[0], channels[2].lastOut);
         float c1 = processChannel(channels[1], c0);
@@ -251,6 +247,48 @@ void audioCallback(void* userdata, Uint8* stream, int len) {
             scopeWriteIdx = (scopeWriteIdx + 1) % SCREEN_W;
         }
     }
+}
+
+void audioWorkerThread() {
+    const char* cmds[] = {
+        "aplay -q -t raw -f S16_LE -r 44100 -c 2 -D default",
+        "aplay -q -t raw -f S16_LE -r 44100 -c 2 -D plughw:0,0",
+        "aplay -q -t raw -f S16_LE -r 44100 -c 2 -D hw:0,0"
+    };
+    const char* names[] = { "APLAY DEFAULT", "APLAY PLUGHW", "APLAY HW:0,0" };
+
+    Sint16 buf[BUFFER_SIZE * 2];
+
+    for (int attempt = 0; attempt < 3 && appRunning; attempt++) {
+        printf("[AUDIO] Trying %s...\n", cmds[attempt]);
+        FILE* pipe = popen(cmds[attempt], "w");
+        if (!pipe) continue;
+
+        generateAudioBuffer(buf, BUFFER_SIZE);
+        size_t written = std::fwrite(buf, sizeof(Sint16), BUFFER_SIZE * 2, pipe);
+        std::fflush(pipe);
+
+        if (written == BUFFER_SIZE * 2) {
+            audioActive = true;
+            std::snprintf(audioStatusStr, sizeof(audioStatusStr), "OK (%s)", names[attempt]);
+            printf("[AUDIO] %s\n", audioStatusStr);
+
+            while (appRunning) {
+                generateAudioBuffer(buf, BUFFER_SIZE);
+                if (std::fwrite(buf, sizeof(Sint16), BUFFER_SIZE * 2, pipe) != BUFFER_SIZE * 2) {
+                    break;
+                }
+                std::fflush(pipe);
+            }
+            pclose(pipe);
+            return;
+        }
+        pclose(pipe);
+    }
+
+    audioActive = false;
+    std::snprintf(audioStatusStr, sizeof(audioStatusStr), "FAILED (APLAY)");
+    printf("[AUDIO] %s\n", audioStatusStr);
 }
 
 // --- Графические примитивы ---
@@ -328,19 +366,19 @@ void drawChar(SDL_Surface* s, int x, int y, char c, Uint32 col, int scale = 1) {
     }
 }
 
-void drawTextLeft(SDL_Surface* s, int x, int y, const char* str, Uint32 col, int scale = 1) {
-    int len = std::strlen(str);
-    for (int i = 0; i < len; i++) {
-        drawChar(s, x + i * 6 * scale, y, str[i], col, scale);
-    }
-}
-
 void drawTextCentered(SDL_Surface* s, int cx, int y, const char* str, Uint32 col, int scale = 1) {
     int len = std::strlen(str);
     int totalW = len * (6 * scale) - scale;
     int startX = cx - totalW / 2;
     for (int i = 0; i < len; i++) {
         drawChar(s, startX + i * 6 * scale, y, str[i], col, scale);
+    }
+}
+
+void drawTextLeft(SDL_Surface* s, int x, int y, const char* str, Uint32 col, int scale = 1) {
+    int len = std::strlen(str);
+    for (int i = 0; i < len; i++) {
+        drawChar(s, x + i * 6 * scale, y, str[i], col, scale);
     }
 }
 
@@ -376,14 +414,14 @@ void drawKnob(SDL_Surface* s, int cx, int cy, float val, const char* label, cons
     drawTextCentered(s, cx, cy + 28, valText, selected ? 0xFFFFFFFF : textCol, 1);
 }
 
-void drawTopButton(SDL_Surface* s, int x, int y, int w, int h, const char* text,
-                   bool focused, bool activeState, Uint32 activeColor, int flashFrames) {
+void drawTopButton(SDL_Surface* s, int x, int y, int w, int h, const char* label,
+                   Uint32 ledAccent, bool focused, int flashFrames) {
     Uint32 fillCol = 0xFF1A1D24;
     Uint32 borderCol = focused ? 0xFFFFFFFF : 0xFF3A3F4D;
     Uint32 txtCol = focused ? 0xFFFFFFFF : 0xFFB8BECA;
 
-    if (flashFrames > 0 || activeState) {
-        fillCol = activeColor;
+    if (flashFrames > 0) {
+        fillCol = ledAccent;
         borderCol = 0xFFFFFFFF;
         txtCol = 0xFF111215;
     } else if (focused) {
@@ -391,15 +429,15 @@ void drawTopButton(SDL_Surface* s, int x, int y, int w, int h, const char* text,
     }
 
     drawFillRect(s, x, y + 2, w, h, 0xFF0A0B0D);
-    int offsetY = (flashFrames > 0 || activeState) ? 2 : 0;
+    int offsetY = (flashFrames > 0) ? 2 : 0;
 
     drawFillRect(s, x, y + offsetY, w, h, fillCol);
     drawRectOutline(s, x, y + offsetY, w, h, borderCol);
 
-    Uint32 ledCol = (flashFrames > 0 || activeState) ? 0xFF111215 : (focused ? activeColor : 0xFF4B5262);
+    Uint32 ledCol = (flashFrames > 0) ? 0xFF111215 : (focused ? ledAccent : 0xFF4B5262);
     drawFillRect(s, x + 7, y + offsetY + (h / 2) - 2, 4, 4, ledCol);
 
-    drawTextCentered(s, x + w / 2 + 4, y + offsetY + (h / 2) - 3, text, txtCol, 1);
+    drawTextCentered(s, x + w / 2 + 4, y + offsetY + (h / 2) - 3, label, txtCol, 1);
 }
 
 int main(int argc, char* argv[]) {
@@ -407,30 +445,28 @@ int main(int argc, char* argv[]) {
     setvbuf(stderr, NULL, _IONBF, 0);
     std::srand((unsigned int)std::time(nullptr));
 
-    pushDebugLog("[INIT] STARTING NOISEBRICK...");
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_AUDIO) != 0) {
-        pushDebugLog("[ERR] SDL_INIT: %s", SDL_GetError());
+    printf("[INIT] STARTING NOISEBRICK...\n");
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) != 0) {
+        printf("[INIT] SDL_Init FAILED: %s\n", SDL_GetError());
         return 1;
     }
     SDL_ShowCursor(SDL_DISABLE);
     SDL_JoystickEventState(SDL_ENABLE);
     SDL_Joystick* joy = SDL_JoystickOpen(0);
+
     if (joy) {
-        pushDebugLog("[JOY] OPENED: %s (BTNS:%d HATS:%d)",
-                     SDL_JoystickName(0), SDL_JoystickNumButtons(joy), SDL_JoystickNumHats(joy));
+        printf("[JOY] OPENED: %s (BTNS:%d HATS:%d)\n",
+               SDL_JoystickName(0), SDL_JoystickNumButtons(joy), SDL_JoystickNumHats(joy));
     } else {
-        pushDebugLog("[JOY] NONE (%s)", SDL_GetError());
+        printf("[JOY] FAILED TO OPEN JOYSTICK 0!\n");
     }
 
     SDL_Surface* screen = SDL_SetVideoMode(SCREEN_W, SCREEN_H, 32, SDL_SWSURFACE);
     if (!screen) {
-        pushDebugLog("[ERR] VIDEOMODE: %s", SDL_GetError());
+        printf("[INIT] SDL_SetVideoMode FAILED: %s\n", SDL_GetError());
         SDL_Quit();
         return 1;
     }
-
-    char audioDriverName[64] = "NONE";
-    bool audioOK = false;
 
     for (int i = 0; i < 3; i++) channels[i].init(i);
 
@@ -444,15 +480,26 @@ int main(int argc, char* argv[]) {
     int curRow = 0;
     int topBtnIdx = 1;
     int rndFlashFrames = 0;
-    bool debugMode = false;
+    int dbgFlashFrames = 0;
 
-    bool running = true;
+    bool debugMode = false;
+    int lastBtnCode = -1;
+    char lastBtnState[16] = "NONE";
+    int lastHatVal = 0;
+    std::vector<std::string> debugHistory;
+
     bool audioStarted = false;
     int frameCounter = 0;
     SDL_Event ev;
 
+    auto logDebugEvent = [&](const char* msg) {
+        printf("%s\n", msg);
+        debugHistory.push_back(msg);
+        if (debugHistory.size() > 9) debugHistory.erase(debugHistory.begin());
+    };
+
     auto adjustParam = [&](float delta) {
-        if (curRow < 0 || debugMode) return;
+        if (curRow < 0) return;
         int chIdx = curCol / 2;
         int subCol = curCol % 2;
         int paramIdx = curRow * 2 + subCol;
@@ -468,88 +515,59 @@ int main(int argc, char* argv[]) {
             case 5: target = &ch.vol; break;
         }
         if (target) {
-            SDL_LockAudio();
+            std::lock_guard<std::mutex> lock(audioMtx);
             *target = std::clamp(*target + delta, 0.0f, 1.0f);
-            SDL_UnlockAudio();
         }
     };
 
     auto randomizeChannel = [&](int idx) {
-        SDL_LockAudio();
+        std::lock_guard<std::mutex> lock(audioMtx);
         channels[idx].wave     = (float)rand() / (float)RAND_MAX;
         channels[idx].freq     = (float)rand() / (float)RAND_MAX;
         channels[idx].distType = (float)rand() / (float)RAND_MAX;
         channels[idx].distAmt  = 0.15f + 0.85f * ((float)rand() / (float)RAND_MAX);
         channels[idx].cutoff   = 0.20f + 0.80f * ((float)rand() / (float)RAND_MAX);
-        SDL_UnlockAudio();
     };
 
     auto triggerRandomAll = [&]() {
         for (int i = 0; i < 3; i++) randomizeChannel(i);
         rndFlashFrames = 10;
-        pushDebugLog("[ACT] RANDOM ALL CHANNELS");
     };
 
     auto moveLeft = [&]() {
-        if (curRow == -1) topBtnIdx = (topBtnIdx == 0) ? 1 : 0;
+        if (curRow < 0) topBtnIdx = (topBtnIdx + 1) % 2;
         else curCol = (curCol + 5) % 6;
     };
     auto moveRight = [&]() {
-        if (curRow == -1) topBtnIdx = (topBtnIdx == 0) ? 1 : 0;
+        if (curRow < 0) topBtnIdx = (topBtnIdx + 1) % 2;
         else curCol = (curCol + 1) % 6;
     };
     auto moveUp = [&]() {
-        if (debugMode) return;
         if (curRow == 0) curRow = -1;
         else if (curRow > 0) curRow--;
         else curRow = 2;
     };
     auto moveDown = [&]() {
-        if (debugMode) return;
         if (curRow < 2) curRow++;
         else curRow = -1;
     };
 
-    auto triggerTestTone = [&]() {
-        SDL_LockAudio();
-        channels[0].wave = 0.0f;
-        channels[0].freq = 0.56f;
-        channels[0].distType = 0.0f;
-        channels[0].distAmt = 0.0f;
-        channels[0].cutoff = 1.0f;
-        channels[0].vol = 0.85f;
-        channels[0].active = true;
-        SDL_UnlockAudio();
-        pushDebugLog("[TEST] 440HZ TONE TRIGGERED ON CH1");
-    };
-
-    while (running) {
+    while (appRunning) {
         if (!audioStarted && frameCounter == 3) {
-            SDL_AudioSpec desired;
-            std::memset(&desired, 0, sizeof(desired));
-            desired.freq = SAMPLE_RATE;
-            desired.format = AUDIO_S16SYS;
-            desired.channels = 2;
-            desired.samples = BUFFER_SIZE;
-            desired.callback = audioCallback;
-            desired.userdata = NULL;
-            if (SDL_OpenAudio(&desired, NULL) == 0) {
-                SDL_AudioDriverName(audioDriverName, sizeof(audioDriverName));
-                audioOK = true;
-                SDL_PauseAudio(0);
-                pushDebugLog("[AUDIO] OK! DRIVER: %s", audioDriverName);
-            } else {
-                pushDebugLog("[AUDIO] FAIL: %s", SDL_GetError());
-            }
+            std::thread(audioWorkerThread).detach();
             audioStarted = true;
         }
         frameCounter++;
 
         while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_QUIT) running = false;
+            if (ev.type == SDL_QUIT) appRunning = false;
 
             if (ev.type == SDL_JOYHATMOTION) {
-                pushDebugLog("[HAT] HAT=%d VAL=%d", (int)ev.jhat.hat, (int)ev.jhat.value);
+                lastHatVal = ev.jhat.value;
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "[HAT] HAT=%d VAL=%d", ev.jhat.hat, ev.jhat.value);
+                logDebugEvent(buf);
+
                 if (!debugMode) {
                     if (ev.jhat.value & SDL_HAT_LEFT)  moveLeft();
                     if (ev.jhat.value & SDL_HAT_RIGHT) moveRight();
@@ -558,91 +576,98 @@ int main(int argc, char* argv[]) {
                 }
             }
 
+            if (ev.type == SDL_JOYBUTTONUP) {
+                lastBtnCode = ev.jbutton.button;
+                std::snprintf(lastBtnState, sizeof(lastBtnState), "RELEASED");
+            }
+
             if (ev.type == SDL_JOYBUTTONDOWN) {
-                int btn = (int)ev.jbutton.button;
-                int chIdx = curCol / 2;
+                int btn = ev.jbutton.button;
+                lastBtnCode = btn;
+                std::snprintf(lastBtnState, sizeof(lastBtnState), "PRESSED");
+
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "[BTN] CODE = %d", btn);
+                logDebugEvent(buf);
 
                 if (debugMode) {
-                    pushDebugLog("[BTN DOWN] CODE = %d", btn);
                     if (btn == JOY_A) {
                         debugMode = false;
-                        pushDebugLog("[DEBUG] CLOSED");
+                        dbgFlashFrames = 6;
                     } else if (btn == JOY_B) {
-                        triggerTestTone();
-                    } else if (btn == JOY_MENU || (btn == JOY_START && joy && SDL_JoystickGetButton(joy, JOY_SELECT))) {
-                        running = false;
+                        std::lock_guard<std::mutex> lock(audioMtx);
+                        channels[0].active = true;
+                        channels[0].wave = 0.05f;
+                        channels[0].freq = 0.56f;
+                        channels[0].distAmt = 0.0f;
+                        channels[0].cutoff = 1.0f;
+                        channels[0].vol = 0.85f;
+                        logDebugEvent("[TEST] CH1 SINE 440HZ TRIGGERED!");
+                    } else if (btn == JOY_START && joy && SDL_JoystickGetButton(joy, JOY_SELECT)) {
+                        appRunning = false;
                     }
                     continue;
                 }
 
-                pushDebugLog("[BTN] %d", btn);
-                switch (btn) {
-                    case JOY_L1: // L1 = 5 (плавное уменьшение; если зажат SELECT -> быстрое -12%)
-                        if (joy && SDL_JoystickGetButton(joy, JOY_SELECT)) adjustParam(-0.12f);
-                        else adjustParam(-0.02f);
-                        break;
-                    case JOY_R1: // R1 = 6 (плавное увеличение; если зажат SELECT -> быстрое +12%)
-                        if (joy && SDL_JoystickGetButton(joy, JOY_SELECT)) adjustParam(+0.12f);
-                        else adjustParam(+0.02f);
-                        break;
+                int chIdx = curCol / 2;
+                bool isSelectHeld = (joy && SDL_JoystickGetButton(joy, JOY_SELECT));
 
-                    case JOY_A: // A = 0
+                switch (btn) {
+                    case JOY_L1:
+                        adjustParam(isSelectHeld ? -0.12f : -0.02f);
+                        break;
+                    case JOY_R1:
+                        adjustParam(isSelectHeld ? +0.12f : +0.02f);
+                        break;
+                    case JOY_A:
                         if (curRow == -1) {
                             if (topBtnIdx == 0) {
                                 debugMode = true;
-                                pushDebugLog("[DEBUG] OPENED");
+                                dbgFlashFrames = 8;
                             } else {
                                 triggerRandomAll();
                             }
                         } else {
-                            SDL_LockAudio();
+                            std::lock_guard<std::mutex> lock(audioMtx);
                             channels[chIdx].active = !channels[chIdx].active;
-                            SDL_UnlockAudio();
                         }
                         break;
-                    case JOY_B: // B = 1
-                        SDL_LockAudio();
+                    case JOY_B: {
+                        std::lock_guard<std::mutex> lock(audioMtx);
                         channels[chIdx].trigEnv = 1.0f;
-                        SDL_UnlockAudio();
                         break;
-                    case JOY_X: // X = 2
+                    }
+                    case JOY_X:
                         randomizeChannel(chIdx);
                         rndFlashFrames = 6;
                         break;
-                    case JOY_Y: // Y = 3
+                    case JOY_Y:
                         triggerRandomAll();
                         break;
-                    case JOY_MENU: // MENU = 9 (чистый выход без конфликтов!)
-                        running = false;
+                    case JOY_MENU:
+                        appRunning = false;
                         break;
-                    case JOY_START: // START = 8 (+ SELECT = 7)
-                        if (joy && SDL_JoystickGetButton(joy, JOY_SELECT)) {
-                            running = false;
-                        }
+                    case JOY_START:
+                        if (isSelectHeld) appRunning = false;
                         break;
-                    case JOY_VOL_UP: // VOL+ = 10
-                        SDL_LockAudio();
+                    case JOY_VOL_UP: {
+                        std::lock_guard<std::mutex> lock(audioMtx);
                         masterVolume = std::clamp(masterVolume + MASTER_VOLUME_STEP, 0.0f, 1.0f);
-                        SDL_UnlockAudio();
                         break;
-                    case JOY_VOL_DOWN: // VOL- = 11
-                        SDL_LockAudio();
+                    }
+                    case JOY_VOL_DOWN: {
+                        std::lock_guard<std::mutex> lock(audioMtx);
                         masterVolume = std::clamp(masterVolume - MASTER_VOLUME_STEP, 0.0f, 1.0f);
-                        SDL_UnlockAudio();
                         break;
-                    default:
-                        break;
+                    }
+                    default: break;
                 }
-            }
-
-            if (ev.type == SDL_JOYBUTTONUP && debugMode) {
-                pushDebugLog("[BTN UP]   CODE = %d", (int)ev.jbutton.button);
             }
         }
 
         if (rndFlashFrames > 0) rndFlashFrames--;
+        if (dbgFlashFrames > 0) dbgFlashFrames--;
 
-        // --- Рендеринг ---
         SDL_LockSurface(screen);
         drawFillRect(screen, 0, 0, SCREEN_W, SCREEN_H, bgCol);
 
@@ -652,11 +677,9 @@ int main(int argc, char* argv[]) {
         drawTextCentered(screen, 68, 15, "NOISEBRICK // 3CH", 0xFF6B7280, 1);
 
         {
-            SDL_LockAudio();
-            float mv = masterVolume;
-            SDL_UnlockAudio();
+            std::lock_guard<std::mutex> lock(audioMtx);
             char volStr[24];
-            std::snprintf(volStr, sizeof(volStr), "VOL %d%%", (int)(mv * 100.0f + 0.5f));
+            std::snprintf(volStr, sizeof(volStr), "VOL %d%%", (int)(masterVolume * 100.0f + 0.5f));
             drawTextCentered(screen, 68, 26, volStr, 0xFF6B7280, 1);
         }
 
@@ -671,38 +694,50 @@ int main(int argc, char* argv[]) {
             prevX = x; prevY = y;
         }
 
-        drawTopButton(screen, SCREEN_W - 204, 13, 82, 22, "DEBUG",
-                      (curRow == -1 && topBtnIdx == 0), debugMode, 0xFFFFB300, 0);
-        drawTopButton(screen, SCREEN_W - 114, 13, 98, 22, "RANDOM [Y]",
-                      (curRow == -1 && topBtnIdx == 1), false, 0xFF00E5FF, rndFlashFrames);
-
-        int topY = 130;
-        int bottomY = SCREEN_H - 24;
+        drawTopButton(screen, SCREEN_W - 196, 13, 76, 22, "DEBUG", 0xFFFFB300,
+                      (curRow == -1 && topBtnIdx == 0), dbgFlashFrames);
+        drawTopButton(screen, SCREEN_W - 114, 13, 98, 22, "RANDOM [Y]", 0xFF00E5FF,
+                      (curRow == -1 && topBtnIdx == 1), rndFlashFrames);
 
         if (debugMode) {
-            drawRectOutline(screen, 10, topY, SCREEN_W - 20, bottomY - topY, 0xFFFFB300);
-            drawFillRect(screen, 10, topY, SCREEN_W - 20, 18, 0xFFFFB300);
-            drawTextCentered(screen, SCREEN_W / 2, topY + 6, "HARDWARE & INPUT DEBUGGER", 0xFF111215, 1);
+            int boxX = 20, boxY = 132, boxW = SCREEN_W - 40, boxH = SCREEN_H - 160;
+            drawFillRect(screen, boxX, boxY, boxW, boxH, 0xFF16181F);
+            drawRectOutline(screen, boxX, boxY, boxW, boxH, 0xFFFFB300);
+            drawFillRect(screen, boxX, boxY, boxW, 18, 0xFFFFB300);
+            drawTextCentered(screen, SCREEN_W / 2, boxY + 5, "HARDWARE & INPUT DIAGNOSTIC // DEBUG MODE", 0xFF111215, 1);
 
-            char sysInfo[128];
-            std::snprintf(sysInfo, sizeof(sysInfo), "AUDIO: %s (%s)  |  JOYSTICK: %s",
-                          audioOK ? "ACTIVE" : "FAILED", audioDriverName,
-                          joy ? SDL_JoystickName(0) : "NONE");
-            drawTextLeft(screen, 22, topY + 26, sysInfo, 0xFF00E5FF, 1);
+            char infoLine[96];
+            std::snprintf(infoLine, sizeof(infoLine), "JOYSTICK: %s | AUDIO: %s",
+                          joy ? SDL_JoystickName(0) : "NONE", audioStatusStr);
+            drawTextLeft(screen, boxX + 14, boxY + 28, infoLine, audioActive ? 0xFF00E5FF : 0xFFFF4081, 1);
 
-            drawLine(screen, 20, topY + 42, SCREEN_W - 20, topY + 42, gridCol);
+            char curCodeStr[96];
+            if (lastBtnCode >= 0) {
+                std::snprintf(curCodeStr, sizeof(curCodeStr), "LAST BUTTON: CODE = %d (%s)   |   LAST HAT = %d",
+                              lastBtnCode, lastBtnState, lastHatVal);
+            } else {
+                std::snprintf(curCodeStr, sizeof(curCodeStr), "PRESS ANY BUTTON TO SEE ITS CODE...   |   LAST HAT = %d", lastHatVal);
+            }
+            drawFillRect(screen, boxX + 14, boxY + 46, boxW - 28, 22, 0xFF222631);
+            drawTextLeft(screen, boxX + 20, boxY + 53, curCodeStr, 0xFFFFFFFF, 1);
 
-            int logY = topY + 52;
-            for (size_t i = 0; i < debugLogs.size(); i++) {
-                Uint32 rowCol = (i == debugLogs.size() - 1) ? 0xFF00E5FF : 0xFFB8BECA;
-                drawTextLeft(screen, 24, logY + (int)i * 18, debugLogs[i].c_str(), rowCol, 1);
+            drawTextLeft(screen, boxX + 14, boxY + 76,
+                         "MAP: A=0 B=1 X=2 Y=3 L1=5 R1=6 SEL=7 START=8 MENU=9 VOL+=10 VOL-=11",
+                         0xFF9EA4B3, 1);
+
+            drawTextLeft(screen, boxX + 14, boxY + 96, "EVENT LOG:", 0xFFFFB300, 1);
+            for (size_t i = 0; i < debugHistory.size(); i++) {
+                drawTextLeft(screen, boxX + 14, boxY + 112 + (int)i * 14, debugHistory[i].c_str(), 0xFFB8BECA, 1);
             }
 
-            drawTextCentered(screen, SCREEN_W / 2, SCREEN_H - 15,
-                             "[A]: CLOSE DEBUG   [B]: TEST 440HZ TONE   [MENU]: EXIT APP",
-                             0xFFFFB300, 1);
+            drawTextCentered(screen, SCREEN_W / 2, boxY + boxH - 16,
+                             "[B] FORCE 440HZ TONE   |   [A] CLOSE DEBUG   |   [SEL+START] EXIT APP",
+                             0xFF00E5FF, 1);
         } else {
             int colW = (SCREEN_W - 20) / 3;
+            int topY = 130;
+            int bottomY = SCREEN_H - 24;
+
             for (int c = 0; c < 3; c++) {
                 int x0 = 10 + c * colW;
                 SynthChannel& ch = channels[c];
@@ -742,18 +777,17 @@ int main(int argc, char* argv[]) {
                     }
                 }
             }
-
-            drawTextCentered(screen, SCREEN_W / 2, SCREEN_H - 15,
-                             "DPAD:NAV L1/R1:FINE SEL+L1/R1:FAST A:MUTE B:TRIG X:RND-CH Y:RND-ALL MENU:EXIT",
-                             0xFF6B7280, 1);
         }
+
+        drawTextCentered(screen, SCREEN_W / 2, SCREEN_H - 15,
+                         "DPAD:NAV L1/R1:FINE SEL+L1/R1:FAST A:MUTE B:TRIG X:RND-CH Y:RND-ALL MENU:EXIT",
+                         0xFF6B7280, 1);
 
         SDL_UnlockSurface(screen);
         SDL_Flip(screen);
         SDL_Delay(16);
     }
 
-    if (audioStarted) SDL_CloseAudio();
     if (joy) SDL_JoystickClose(joy);
     SDL_Quit();
     return 0;
