@@ -12,9 +12,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: alsa-project/alsa-lib
-          ref: v1.2.4
+          ref: v1.0.29
           path: alsa-lib
-      - name: Build Static ALSA + Static SDL 1.2 & NoiseBrick (ARM Hard-Float)
+      - name: Build uClibc-compatible ALSA + SDL 1.2 & NoiseBrick
         run: |
           set -e
           sudo apt-get update
@@ -23,7 +23,7 @@ jobs:
           SYSROOT="$(pwd)/sysroot"
           mkdir -p "$SYSROOT"
 
-          # 1. Компилируем статическую alsa-lib (libasound.a)
+          # 1. Компилируем статическую alsa-lib v1.0.29 (совместимую с ioctl старого ядра 3.4 Actions ATM7039S!)
           cd alsa-lib
           libtoolize --force --copy --automake
           aclocal
@@ -32,12 +32,12 @@ jobs:
           autoconf
           CFLAGS="-O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard" \
           ./configure --host=arm-linux-gnueabihf --prefix="$SYSROOT" \
-            --enable-static --disable-shared --disable-python --disable-topology --disable-ucm
+            --enable-static --disable-shared --disable-python
           make -j$(nproc)
           make install
           cd ..
 
-          # 2. Компилируем статическую SDL 1.2 с вшитой ALSA (--disable-alsa-shared)
+          # 2. Компилируем статическую SDL 1.2 с вшитой старой ALSA
           cd SDL-1.2.15
           ./autogen.sh
           CFLAGS="-O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard -fcommon -I$SYSROOT/include" \
@@ -52,16 +52,15 @@ jobs:
           make install
           cd ..
 
-          # 3. Собираем полностью автономный статический бинарник (-static)
+          # 3. Собираем полностью автономный статический бинарник
           mkdir -p out/NoiseBrick
           arm-linux-gnueabihf-g++ -O3 -std=c++17 -march=armv7-a -mfpu=neon -mfloat-abi=hard \
             main.cpp -o out/NoiseBrick/NoiseBrick \
             -I"$SYSROOT/include" -L"$SYSROOT/lib" \
             -lSDL -lasound -lpthread -lm -ldl -static
 
-          # 4. Копируем полные конфиги ALSA и патчим конфиг карты (убираем hooks/ie958 и ставим plug:hw:0,0)
+          # 4. Копируем конфиги ALSA v1.0.29
           cp -r "$SYSROOT/share/alsa" out/NoiseBrick/alsa_share
-
           cat << 'ALSACONF' >> out/NoiseBrick/alsa_share/alsa.conf
 
           pcm.!default {
@@ -74,7 +73,7 @@ jobs:
           }
           ALSACONF
 
-          # 5. Скрипт запуска: диагностика через встроенный в libasound тест или чистый вывод, плюс поиск системных конфигов ALSA в прошивке
+          # 5. Скрипт запуска с чистым возвратом в GarlicOS (перерисовка экрана при выходе)
           cat << 'EOF' > out/NoiseBrick.sh
           #!/bin/sh
           progdir=$(dirname "$0")/NoiseBrick
@@ -85,14 +84,12 @@ jobs:
           export SDL_AUDIODRIVER=alsa
           export ALSA_CONFIG_DIR="$progdir/alsa_share"
           export ALSA_CONFIG_PATH="$progdir/alsa_share/alsa.conf"
-          export LIBASOUND_DEBUG=1
-          unset AUDIODEV
 
           HOME="$progdir" ./NoiseBrick > "$progdir/log.txt" 2>&1
-          echo "=== SYSTEM ALSA FILES ===" >> "$progdir/log.txt"
-          find /usr /etc /mnt/mmc/CFW -name "*asound*" -o -name "*alsa*" 2>/dev/null >> "$progdir/log.txt"
-          echo "=== FUSER / OPEN FILES ON SND ===" >> "$progdir/log.txt"
-          ls -la /proc/[0-9]*/fd/* 2>/dev/null | grep snd >> "$progdir/log.txt"
+
+          # Возвращаем управление дисплеем оболочке GarlicOS (устраняет чёрный экран после выхода!)
+          dd if=/dev/zero of=/dev/fb0 bs=1228800 count=1 >/dev/null 2>&1
+          killall -CONT MainUI >/dev/null 2>&1
           EOF
           chmod +x out/NoiseBrick/NoiseBrick out/NoiseBrick.sh
       - name: Upload ready APPS package
