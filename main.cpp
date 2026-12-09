@@ -535,12 +535,24 @@ int main(int argc, char* argv[]) {
             // Обработка кнопок RG35XX через SDL_JOYBUTTONDOWN
             if (ev.type == SDL_JOYBUTTONDOWN) {
                 int chIdx = curCol / 2;
-                switch (ev.jbutton.button) {
-                    case JOY_LEFT:  moveLeft(); break;
-                    case JOY_RIGHT: moveRight(); break;
-                    case JOY_UP:    moveUp(); break;
-                    case JOY_DOWN:  moveDown(); break;
+                // Диагностика: печатаем сырой код кнопки, чтобы можно было
+                // сверить реальную раскладку железа (в т.ч. Vol+/Vol-) с
+                // enum RGJoyButton ниже. Смотрите log.txt после нажатий.
+                printf("[input] joybutton=%d\n", (int)ev.jbutton.button);
 
+                // ВАЖНО: крестовина (D-pad) на оригинальном (не plus) RG35XX
+                // приходит через SDL_JOYHATMOTION (обработка выше) — отдельных
+                // кнопок 11..14 (UP/DOWN/LEFT/RIGHT) у неё нет. На этом
+                // устройстве нет и физической кнопки MENU (её добавили только
+                // в более поздних ревизиях) — числа 10 и 11 в реальности
+                // соответствуют кнопкам Vol+ / Vol-, которые драйвер
+                // подкладывает как обычные joystick-кнопки. Поэтому case'ы
+                // JOY_LEFT/RIGHT/UP/DOWN и JOY_MENU здесь убраны: они
+                // совпадали по номерам с Vol+/Vol- и вызывали навигацию/выход
+                // вместо регулировки громкости. Если после сборки лог покажет
+                // другие реальные номера для Vol+/Vol-, впишите их явно сюда.
+
+                switch (ev.jbutton.button) {
                     case JOY_L1: adjustParam(-0.02f); break;
                     case JOY_R1: adjustParam(+0.02f); break;
                     case JOY_L2: adjustParam(-0.12f); break;
@@ -565,9 +577,6 @@ int main(int argc, char* argv[]) {
                         break;
                     case JOY_Y:
                         triggerRandomAll();
-                        break;
-                    case JOY_MENU: // Быстрый выход по кнопке MENU в центре консоли
-                        running = false;
                         break;
                     case JOY_START:
                         if (joy && SDL_JoystickGetButton(joy, JOY_SELECT)) running = false;
@@ -676,7 +685,7 @@ int main(int argc, char* argv[]) {
         }
 
         drawTextCentered(screen, SCREEN_W / 2, SCREEN_H - 15,
-                         "DPAD:NAV  L1/R1:FINE  L2/R2:FAST  A:MUTE  B:TRIG  X:RND-CH  Y:RND-ALL  MENU:EXIT",
+                         "DPAD:NAV  L1/R1:FINE  L2/R2:FAST  A:MUTE  B:TRIG  X:RND-CH  Y:RND-ALL  SEL+START:EXIT",
                          0xFF6B7280, 1);
 
         SDL_UnlockSurface(screen);
