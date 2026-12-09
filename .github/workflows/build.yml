@@ -59,17 +59,14 @@ jobs:
             -I"$SYSROOT/include" -L"$SYSROOT/lib" \
             -lSDL -lasound -lpthread -lm -ldl -static
 
-          # 4. Копируем полные конфиги ALSA и исправляем pcm.default в alsa.conf (так как SDL 1.2 открывает "default", а .asoundrc не читается без dmix/plug)
+          # 4. Копируем полные конфиги ALSA и патчим конфиг карты (убираем hooks/ie958 и ставим plug:hw:0,0)
           cp -r "$SYSROOT/share/alsa" out/NoiseBrick/alsa_share
 
-          # Жёстко переопределяем устройство default в конце alsa.conf на плагин plug поверх hw:0,0 (ATC2603C)
           cat << 'ALSACONF' >> out/NoiseBrick/alsa_share/alsa.conf
 
           pcm.!default {
               type plug
-              slave {
-                  pcm "hw:0,0"
-              }
+              slave.pcm "hw:0,0"
           }
           ctl.!default {
               type hw
@@ -77,7 +74,7 @@ jobs:
           }
           ALSACONF
 
-          # 5. Скрипт запуска: запускаем ОДИН раз (без цикла 0..2, который заставлял нажимать MENU 3 раза!)
+          # 5. Скрипт запуска: диагностика через встроенный в libasound тест или чистый вывод, плюс поиск системных конфигов ALSA в прошивке
           cat << 'EOF' > out/NoiseBrick.sh
           #!/bin/sh
           progdir=$(dirname "$0")/NoiseBrick
@@ -88,9 +85,14 @@ jobs:
           export SDL_AUDIODRIVER=alsa
           export ALSA_CONFIG_DIR="$progdir/alsa_share"
           export ALSA_CONFIG_PATH="$progdir/alsa_share/alsa.conf"
+          export LIBASOUND_DEBUG=1
           unset AUDIODEV
 
           HOME="$progdir" ./NoiseBrick > "$progdir/log.txt" 2>&1
+          echo "=== SYSTEM ALSA FILES ===" >> "$progdir/log.txt"
+          find /usr /etc /mnt/mmc/CFW -name "*asound*" -o -name "*alsa*" 2>/dev/null >> "$progdir/log.txt"
+          echo "=== FUSER / OPEN FILES ON SND ===" >> "$progdir/log.txt"
+          ls -la /proc/[0-9]*/fd/* 2>/dev/null | grep snd >> "$progdir/log.txt"
           EOF
           chmod +x out/NoiseBrick/NoiseBrick out/NoiseBrick.sh
       - name: Upload ready APPS package
